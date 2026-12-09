@@ -1,0 +1,10 @@
+{
+  "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+  "revision": "95e7771c7eddf10c46201b6f425bf03d353b175c",
+  "alias": "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M",
+  "projector": {"name": "mmproj-Qwen4-35B-A3B-F16.gguf", "bytes": 899283104, "sha256": "2cbab98319622627295d8bc182e79e504e5417c868633119fe1c0037561f1855"},
+  "shards": [
+    {"name": "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf", "bytes": 28292243744, "sha256": "a4effbc40df252e5b791c9859044112175c0686d66107e927ba870f9de7b7d27"},
+    {"name": "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00002-of-00002.gguf", "bytes": 15360344256, "sha256": "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"}
+  ]
+}

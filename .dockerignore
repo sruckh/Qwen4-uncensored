@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!go.mod
+!*.go
+!*_test.go
+!model.lock.json

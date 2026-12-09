@@ -1,0 +1,12 @@
+# Local tool state and generated verification evidence.
+/graft/
+/.goals/
+/.ruff_cache/
+__pycache__/
+*.py[cod]
+
+# Credentials and model files live outside the repository.
+.env
+.env.*
+!.env.example
+*.gguf
