@@ -161,7 +161,8 @@ func TestReadinessMethodsAndTextValidation(t *testing.T) {
 		{"/v1/chat/completions", "POST", "secret", strings.Repeat("x", maxBody+1), 413},
 		{"/v1/chat/completions", "POST", "secret", strings.Replace(chat, `"hi"`, `[{"type":"image_url"}]`, 1), 400},
 		{"/v1/chat/completions", "POST", "secret", strings.Replace(chat, "test", "wrong", 1), 400},
-		{"/v1/chat/completions", "POST", "secret", strings.Replace(chat, `tokens":2`, `tokens":4096`, 1), 400},
+		{"/v1/chat/completions", "POST", "secret", strings.Replace(chat, `tokens":2`, `tokens":4096`, 1), 200},
+		{"/v1/chat/completions", "POST", "secret", strings.Replace(chat, `tokens":2`, `tokens":0`, 1), 400},
 		{"/props", "GET", "secret", "", 404},
 		{"/tools", "POST", "secret", chat, 404},
 	} {
@@ -170,7 +171,7 @@ func TestReadinessMethodsAndTextValidation(t *testing.T) {
 		}
 	}
 	status.Store(failed)
-	if got := call("/ping", "GET", "", ""); got != 503 || calls.Load() != 1 {
+	if got := call("/ping", "GET", "", ""); got != 503 || calls.Load() != 2 {
 		t.Fatalf("failed ping=%d upstream calls=%d", got, calls.Load())
 	}
 }

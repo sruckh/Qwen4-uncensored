@@ -461,8 +461,14 @@ func chatBody(w http.ResponseWriter, r *http.Request, alias string, contextPerSl
 	if n, ok := fields["n"]; ok && string(n) != "1" {
 		return nil, 400, errors.New("only n=1 is supported")
 	}
-	if max < 1 || max > contextPerSlot-1 {
-		return nil, 400, errors.New("output token limit must be below context per slot")
+	if max < 1 {
+		return nil, 400, errors.New("output token limit must be a positive integer")
+	}
+	// Many OpenAI clients send a large default output budget (often 4096).
+	// The engine stops at the slot's context limit anyway, so cap the budget
+	// instead of rejecting an otherwise valid request.
+	if max > contextPerSlot-1 {
+		max = contextPerSlot - 1
 	}
 	fields["max_tokens"] = json.RawMessage(strconv.Itoa(max))
 	data, err = json.Marshal(fields)

@@ -163,6 +163,7 @@ Set `stream: true` for server-sent events. For streaming token counts, also pass
 | Decoded size | 2 MiB per image |
 | Dimensions | 4,096 pixels per side; 4,194,304 pixels combined |
 | Baseline context | 4,096 tokens per slot, including text, images, tool definitions, and output |
+| Output budget | `max_tokens` / `max_completion_tokens` above the per-slot context is capped to `CONTEXT_PER_SLOT − 1`, not rejected |
 | Default image budget | 1,024 tokens per image; configurable up to 2,048 |
 
 Remote image URLs, local file paths, audio, video, `/v1/responses`, and `/v1/embeddings` are not supported.
