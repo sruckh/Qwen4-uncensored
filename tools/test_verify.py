@@ -1,10 +1,12 @@
 import io
+import json
 import time
 import unittest
 from email.message import Message
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.verify import (
+    BASE_CONTEXT_PER_SLOT,
     PROJECTOR,
     VerificationError,
     inspect_engine,
@@ -12,6 +14,7 @@ from tools.verify import (
     score,
     stats,
     vision_smoke,
+    vision_tool_roundtrip,
 )
 
 
@@ -79,7 +82,7 @@ class VerifyTests(unittest.TestCase):
 
     def test_log_gate_rejects_reduced_context_cpu_fallback_and_oom(self):
         good = (
-            "srv init: initializing, n_slots = 2, n_ctx_slot = 2048, kv_unified = 'false'\n"
+            f"srv init: initializing, n_slots = 2, n_ctx_slot = {BASE_CONTEXT_PER_SLOT}, kv_unified = 'false'\n"
             "load_tensors: offloaded 40/41 layers to GPU\n"
             "load_tensors: CUDA0 model buffer size = 15000.00 MiB\n"
             "llama_context: CUDA0 compute buffer size = 435.15 MiB\n"
@@ -87,7 +90,8 @@ class VerifyTests(unittest.TestCase):
         )
         self.assertEqual(inspect_engine(good, 2)["offloaded_layers"], 40)
         for bad in (
-            good.replace("2048", "1024"),
+            good.replace(f"n_ctx_slot = {BASE_CONTEXT_PER_SLOT}", "n_ctx_slot = 1024"),
+            good + "cap image_max_tokens (original=1024) to 256 (n_ubatch = 512)",
             good.replace("CUDA0", "CPU"),
             good.replace(PROJECTOR, "unlocked.gguf"),
             good + "CUDA error: out of memory",
@@ -121,6 +125,34 @@ class VerifyTests(unittest.TestCase):
             self.assertRaisesRegex(VerificationError, "blue image"),
         ):
             vision_smoke(None)
+
+    def test_vision_tool_roundtrip_checks_image_result_and_preserves_call_id(self):
+        def response(choice):
+            return io.BytesIO(json.dumps({"choices": [choice]}).encode())
+
+        function = {"name": "record_image_side", "arguments": '{"side":"right"}'}
+        call = {"id": "call_img", "type": "function", "function": function}
+        first = {"finish_reason": "tool_calls", "message": {"tool_calls": [call]}}
+        api = Mock()
+        api.open.side_effect = [
+            response(first),
+            response({"message": {"content": "Right."}}),
+        ]
+        self.assertEqual(vision_tool_roundtrip(api)["side"], "right")
+        first_request = api.open.call_args_list[0].args[1]
+        second_request = api.open.call_args_list[1].args[1]
+        self.assertEqual(
+            first_request["tool_choice"]["function"]["name"], "record_image_side"
+        )
+        self.assertEqual(second_request["messages"][0], first_request["messages"][0])
+        self.assertEqual(second_request["messages"][1]["tool_calls"], [call])
+        self.assertEqual(second_request["messages"][2]["tool_call_id"], "call_img")
+        self.assertEqual(second_request["tool_choice"], "none")
+
+        function["arguments"] = '{"side":"left"}'
+        api.open.side_effect = [response(first)]
+        with self.assertRaisesRegex(VerificationError, "did not identify the red half"):
+            vision_tool_roundtrip(api)
 
 
 if __name__ == "__main__":

@@ -22,8 +22,11 @@ const (
 var errImageLimit = errors.New("image count, decoded size, or dimensions exceed worker limits")
 
 type chatMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content,omitempty"`
+	Name       string          `json:"name,omitempty"`
+	ToolCalls  []chatToolCall  `json:"tool_calls,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
 }
 
 type contentPart struct {
@@ -45,8 +48,18 @@ func validateMessages(raw json.RawMessage) ([]chatMessage, int, error) {
 	}
 	images, pixels := 0, 0
 	for i, message := range messages {
-		if !oneOf(message.Role, "system", "user", "assistant") || len(message.Content) == 0 {
-			return nil, 0, errors.New("provide content with system, user, or assistant roles")
+		if !oneOf(message.Role, "system", "user", "assistant", "tool") {
+			return nil, 0, errors.New("message roles must be system, user, assistant, or tool")
+		}
+		if err := validateMessageTools(message); err != nil {
+			return nil, 0, err
+		}
+		if len(message.Content) == 0 || string(message.Content) == "null" {
+			if message.Role == "assistant" && len(message.ToolCalls) > 0 {
+				messages[i].Content = nil
+				continue
+			}
+			return nil, 0, errors.New("message content is required unless the assistant is returning tool_calls")
 		}
 		if message.Content[0] == '"' {
 			continue

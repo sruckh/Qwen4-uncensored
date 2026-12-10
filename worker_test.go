@@ -215,17 +215,18 @@ func TestStreamingAndBoundedAdmission(t *testing.T) {
 
 func TestProfileUsesFixedPerSlotContextAndNoFit(t *testing.T) {
 	t.Setenv("SLOTS", "4")
-	t.Setenv("CONTEXT_PER_SLOT", "2048")
-	t.Setenv("IMAGE_MAX_TOKENS", "256")
-	t.Setenv("UBATCH", "512")
-	t.Setenv("BATCH", "512")
+	t.Setenv("CONTEXT_PER_SLOT", "4096")
+	t.Setenv("IMAGE_MIN_TOKENS", "1024")
+	t.Setenv("IMAGE_MAX_TOKENS", "1024")
+	t.Setenv("UBATCH", "2048")
+	t.Setenv("BATCH", "2048")
 	t.Setenv("MMPROJ_OFFLOAD", "on")
 	p, err := loadProfile()
 	if err != nil {
 		t.Fatal(err)
 	}
 	args := strings.Join(p.args(lockedModel(), modelPaths{Weights: "shard1", Projector: "projector.gguf"}, 8081), " ")
-	for _, a := range []string{"--ctx-size 8192", "--parallel 4", "--fit off", "--no-kv-unified", "--cont-batching", "--no-agent", "--cpu-moe", "--mmproj projector.gguf", "--image-max-tokens 256", "--mmproj-offload"} {
+	for _, a := range []string{"--ctx-size 16384", "--parallel 4", "--fit off", "--no-kv-unified", "--cont-batching", "--no-agent", "--jinja", "--cpu-moe", "--mmproj projector.gguf", "--image-min-tokens 1024", "--image-max-tokens 1024", "--mmproj-offload"} {
 		if !strings.Contains(args, a) {
 			t.Errorf("missing %s", a)
 		}

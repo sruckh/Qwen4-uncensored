@@ -38,7 +38,7 @@ const (
 type profile struct {
 	Name, CPUMoE, Lazy, Flash, CacheK, CacheV, ProjectorOffload string
 	Slots, ContextPerSlot, Batch, UBatch, ExpertCache, Threads  int
-	ImageMaxTokens                                              int
+	ImageMinTokens, ImageMaxTokens                              int
 }
 
 func env(key, fallback string) string {
@@ -78,10 +78,11 @@ func loadProfile() (profile, error) {
 		key                 string
 		fallback, low, high int
 	}{
-		{&p.Slots, "SLOTS", 2, 1, 8}, {&p.ContextPerSlot, "CONTEXT_PER_SLOT", 2048, 2048, 32768},
-		{&p.Batch, "BATCH", 512, 64, 4096}, {&p.UBatch, "UBATCH", 512, 64, 4096},
+		{&p.Slots, "SLOTS", 2, 1, 8}, {&p.ContextPerSlot, "CONTEXT_PER_SLOT", 4096, 2048, 32768},
+		{&p.Batch, "BATCH", 2048, 64, 4096}, {&p.UBatch, "UBATCH", 2048, 64, 4096},
 		{&p.ExpertCache, "EXPERT_CACHE_MIB", 0, 0, 16384}, {&p.Threads, "CPU_THREADS", 4, 1, 128},
-		{&p.ImageMaxTokens, "IMAGE_MAX_TOKENS", 256, 128, 1024},
+		{&p.ImageMinTokens, "IMAGE_MIN_TOKENS", 1024, 128, 2048},
+		{&p.ImageMaxTokens, "IMAGE_MAX_TOKENS", 1024, 128, 2048},
 	} {
 		if *x.dst, err = integer(x.key, x.fallback, x.low, x.high); err != nil {
 			return p, err
@@ -97,18 +98,20 @@ func loadProfile() (profile, error) {
 		!oneOf(p.CacheK, "f16", "q8_0") || !oneOf(p.CacheV, "f16", "q8_0") || (p.CacheV != "f16" && p.Flash != "on") {
 		return p, errors.New("invalid batch or cache configuration; UBATCH <= BATCH and quantized V requires FLASH_ATTN=on")
 	}
-	if !oneOf(p.ProjectorOffload, "on", "off") || p.ImageMaxTokens > p.UBatch/2 ||
-		p.ImageMaxTokens*maxImages >= p.ContextPerSlot {
-		return p, errors.New("MMPROJ_OFFLOAD must be on/off, IMAGE_MAX_TOKENS must be at most half UBATCH, and images must leave room in the context")
+	if !oneOf(p.ProjectorOffload, "on", "off") {
+		return p, errors.New("MMPROJ_OFFLOAD must be on or off")
+	}
+	if p.ImageMinTokens > p.ImageMaxTokens || p.ImageMaxTokens > p.UBatch/2 || p.ImageMaxTokens*maxImages >= p.ContextPerSlot {
+		return p, fmt.Errorf("invalid image budget: need IMAGE_MIN_TOKENS <= IMAGE_MAX_TOKENS <= UBATCH/2 and CONTEXT_PER_SLOT > %d * IMAGE_MAX_TOKENS (got min=%d max=%d ubatch=%d context=%d)", maxImages, p.ImageMinTokens, p.ImageMaxTokens, p.UBatch, p.ContextPerSlot)
 	}
 	return p, nil
 }
 
 func (p profile) args(m model, paths modelPaths, port int) []string {
 	a := []string{"-m", paths.Weights, "--mmproj", paths.Projector,
-		"--image-max-tokens", strconv.Itoa(p.ImageMaxTokens),
+		"--image-min-tokens", strconv.Itoa(p.ImageMinTokens), "--image-max-tokens", strconv.Itoa(p.ImageMaxTokens),
 		"--alias", m.Alias, "--host", "127.0.0.1", "--port", strconv.Itoa(port),
-		"--no-webui", "--no-agent", "--cont-batching", "--no-kv-unified", "--fit", "off", "--gpu-layers", "all",
+		"--no-webui", "--no-agent", "--jinja", "--cont-batching", "--no-kv-unified", "--fit", "off", "--gpu-layers", "all",
 		"--load-mode", "mmap", "--lazy-mode", p.Lazy, "--override-tensor", `^per_layer_token_embd\.weight$=CPU`,
 		"--ctx-size", strconv.Itoa(p.Slots * p.ContextPerSlot), "--parallel", strconv.Itoa(p.Slots),
 		"--batch-size", strconv.Itoa(p.Batch), "--ubatch-size", strconv.Itoa(p.UBatch), "--flash-attn", p.Flash,
@@ -477,8 +480,9 @@ func normalizeChatFields(fields map[string]json.RawMessage) error {
 		}
 		switch key {
 		case "model", "messages", "stream", "max_tokens", "max_completion_tokens", "temperature",
-			"top_p", "top_k", "min_p", "seed", "stop", "frequency_penalty", "presence_penalty", "n", "cache_prompt", "ignore_eos":
-			// These fields are supported by our chat API.
+			"top_p", "top_k", "min_p", "seed", "stop", "frequency_penalty", "presence_penalty", "n", "cache_prompt", "ignore_eos",
+			"tools", "tool_choice", "parallel_tool_calls":
+			// Tool-specific fields are validated together below.
 		case "stream_options":
 			var opts struct {
 				IncludeUsage *bool `json:"include_usage"`
@@ -512,13 +516,13 @@ func normalizeChatFields(fields map[string]json.RawMessage) error {
 			} else {
 				fields[key] = json.RawMessage(`{"type":"json_object"}`)
 			}
-		case "tools", "functions":
+		case "functions":
 			var tools []json.RawMessage
 			if err := json.Unmarshal(value, &tools); err != nil || len(tools) != 0 {
 				return fmt.Errorf("%s: tool calling is not supported", key)
 			}
 			delete(fields, key)
-		case "tool_choice", "function_call":
+		case "function_call":
 			var mode string
 			if err := json.Unmarshal(value, &mode); err != nil || !oneOf(mode, "auto", "none") {
 				return fmt.Errorf("%s: tool calling is not supported", key)
@@ -532,7 +536,7 @@ func normalizeChatFields(fields map[string]json.RawMessage) error {
 			delete(fields, key)
 		}
 	}
-	return nil
+	return normalizeChatTools(fields)
 }
 
 func run(ctx context.Context, args []string) error {

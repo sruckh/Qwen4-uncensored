@@ -159,13 +159,19 @@ func TestVisionGatewayForwardsOnlyValidatedInlineImages(t *testing.T) {
 
 func TestVisionProfileRejectsOverlargeTokenBudgetAndCanUseCPUProjector(t *testing.T) {
 	t.Setenv("MMPROJ_OFFLOAD", "off")
-	t.Setenv("IMAGE_MAX_TOKENS", "256")
-	t.Setenv("BATCH", "512")
-	t.Setenv("UBATCH", "256")
+	t.Setenv("IMAGE_MIN_TOKENS", "1024")
+	t.Setenv("IMAGE_MAX_TOKENS", "2048")
+	t.Setenv("BATCH", "4096")
+	t.Setenv("UBATCH", "2048")
+	t.Setenv("CONTEXT_PER_SLOT", "4096")
 	if _, err := loadProfile(); err == nil {
 		t.Fatal("accepted image budget exceeding half the physical microbatch")
 	}
-	t.Setenv("UBATCH", "512")
+	t.Setenv("UBATCH", "4096")
+	if _, err := loadProfile(); err == nil {
+		t.Fatal("accepted an image budget that leaves no available text context")
+	}
+	t.Setenv("CONTEXT_PER_SLOT", "6144")
 	p, err := loadProfile()
 	if err != nil {
 		t.Fatal(err)

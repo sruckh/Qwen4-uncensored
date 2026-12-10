@@ -7,7 +7,7 @@
 [Quick start](#quick-start) · [Runpod setup](#runpod-setup) · [API examples](#api-examples) · [Verification](#verification-and-tuning)
 
 > [!NOTE]
-> **Offline checks pass. Live qualification is pending.** The Go worker container stage builds, but the full CUDA image, real 24 GB inference, vision quality, and hosted endpoint still need verification. The bundled baseline is a starting point, not a throughput result.
+> **Runpod startup and text chat have been verified.** The higher-detail vision and function-calling profile still needs a live check with the target client. The bundled defaults are a starting point, not a measured throughput profile.
 
 ## How requests flow
 
@@ -162,20 +162,27 @@ Set `stream: true` for server-sent events. For streaming token counts, also pass
 | Images | Up to 2 inline PNG or JPEG images |
 | Decoded size | 2 MiB per image |
 | Dimensions | 4,096 pixels per side; 4,194,304 pixels combined |
-| Baseline context | 2,048 tokens per slot, including text, image tokens, template overhead, and output |
+| Baseline context | 4,096 tokens per slot, including text, images, tool definitions, and output |
+| Default image budget | 1,024 tokens per image; configurable up to 2,048 |
 
-Remote image URLs, local file paths, audio, video, tool calling, `/v1/responses`, and `/v1/embeddings` are not supported.
+Remote image URLs, local file paths, audio, video, `/v1/responses`, and `/v1/embeddings` are not supported.
+
+### Client-managed function calling
+
+You can send OpenAI Chat Completions `tools` of type `function` in the same request as an image. `tool_choice` accepts `auto`, `none`, `required`, or a named function. If the assistant returns `tool_calls`, the client can return the result as a `tool` message with the matching `tool_call_id`; keep the assistant's call in the conversation history. Streaming responses are passed through as SSE.
+
+The worker does not execute tools. Built-in server tools and agent mode remain off. Only local JSON Schema references are allowed, and use plain-text response mode when tools are active.
 
 ## Verification and tuning
 
 | Command | What it checks |
 | --- | --- |
 | `make check` | Offline lint, type checks, cache integrity, and HTTP contracts |
-| `make verify-gpu` | Real text and image inference, overlapping text streams, the pinned projector, and sampled VRAM headroom on one GPU |
-| `make benchmark` | Text throughput at concurrency 1 and 2, with vision latency and VRAM recorded separately |
-| `make verify-runpod` | Authenticated readiness, denial without auth, chat streaming, and image answers on an authorized hosted endpoint |
+| `make verify-gpu` | Text and image inference, a vision-plus-tool round trip, overlapping text streams, and sampled VRAM headroom on one GPU |
+| `make benchmark` | Text throughput at concurrency 1 and 2, with vision and function-call latency and VRAM recorded separately |
+| `make verify-runpod` | Authenticated readiness, denial without auth, chat streaming, image answers, and a client tool round trip on an authorized hosted endpoint |
 
-The vision smoke test sends the same question with a red image and a blue image and expects the corresponding answer, once with a regular reply and once with streaming. AtomicChat has not qualified vision with these edited weights. [Upstream issue #33943](https://github.com/ggml-org/llama.cpp/issues/33943) reports slow image processing with a different Qwen4 configuration, so test the exact deployed pair before relying on it.
+The smoke tests check different answers for red and blue images in regular and streamed chat. A separate case asks the model to locate the red half of an image, return that side in a function call, and accept a synthetic client result in a follow-up. AtomicChat has not qualified vision with these edited weights. [Upstream issue #33943](https://github.com/ggml-org/llama.cpp/issues/33943) reports slow image processing with a different Qwen4 configuration, so test the exact deployed pair before relying on it.
 
 For the hosted check, confirm the endpoint runs one worker with the verified digest. Set `RUNPOD_ENDPOINT_URL`, `RUNPOD_IMAGE_DIGEST` (`sha256:…`), and `RUNPOD_API_KEY` before running `make verify-runpod`. This sends billable requests; the public API cannot confirm the digest or replica count for you.
 
@@ -186,7 +193,7 @@ The baseline keeps routed experts on CPU, runs eligible compute on CUDA, and laz
 
 Use `selected_profile.overrides` in `.goals/throughput-qwen4.json` only after a passing run. Requalify when changing the GPU, host CPU/RAM, storage, model, or runtime. Test a local SSD copy before relying on mmap from a remote volume.
 
-The baseline uses 256 tokens per image and a 512-token microbatch. Increasing the image budget may help fine detail and uses more memory. Keep `UBATCH` at least twice `IMAGE_MAX_TOKENS` and `BATCH` at least `UBATCH`. If projector memory leaves too little GPU headroom, test `MMPROJ_OFFLOAD=off make verify-gpu` and compare image latency before using it.
+The baseline uses `IMAGE_MIN_TOKENS=1024`, `IMAGE_MAX_TOKENS=1024`, `BATCH=2048`, `UBATCH=2048`, and `CONTEXT_PER_SLOT=4096`. Remove stale Runpod overrides from earlier builds (such as a 256-token image cap or 512-token batch) to use the new defaults. For more detail, try `IMAGE_MAX_TOKENS=2048`, `BATCH=4096`, `UBATCH=4096`, and `CONTEXT_PER_SLOT=6144` or more. Keep `UBATCH` at least twice `IMAGE_MAX_TOKENS` and `BATCH` at least `UBATCH`. Recheck VRAM headroom and latency before rolling out the larger profile. If the projector leaves too little GPU headroom, test `MMPROJ_OFFLOAD=off make verify-gpu` and compare image latency.
 
 </details>
 

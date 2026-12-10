@@ -34,17 +34,17 @@ CONCURRENCIES = (1, 2)
 REPEATS = 3
 REQUESTS = 6
 MIN_FREE_MIB = 1024
+BASE_CONTEXT_PER_SLOT = 4096
 PROFILES = {
     "baseline": {},
-    "gpu-experts": {"CPU_MOE_LAYERS": "32", "BATCH": "1024", "UBATCH": "512"},
+    "gpu-experts": {"CPU_MOE_LAYERS": "32"},
     "expert-cache": {"EXPERT_CACHE_MIB": "2048"},
     "kv-slots": {
         "SLOTS": "4",
         "FLASH_ATTN": "on",
         "CACHE_K": "q8_0",
         "CACHE_V": "q8_0",
-        "BATCH": "1024",
-        "UBATCH": "512",
+        "BATCH": "4096",
     },
 }
 PARAGRAPHS = (
@@ -271,8 +271,10 @@ def smoke(api):
     return {"regular": regular, "overlapping_sse": streams}
 
 
-def solid_png(rgb: tuple[int, int, int]) -> str:
-    """Generate a deterministic 224×224 PNG data URI without external assets."""
+def solid_png(
+    rgb: tuple[int, int, int], right: tuple[int, int, int] | None = None
+) -> str:
+    """Generate a solid or split 224×224 PNG without external assets."""
 
     def chunk(kind: bytes, data: bytes) -> bytes:
         return (
@@ -283,7 +285,8 @@ def solid_png(rgb: tuple[int, int, int]) -> str:
         )
 
     size = 224
-    pixels = (b"\0" + bytes(rgb) * size) * size
+    row = bytes(rgb) * (size // 2) + bytes(right or rgb) * (size // 2)
+    pixels = (b"\0" + row) * size
     header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
     png = (
         b"\x89PNG\r\n\x1a\n"
@@ -316,6 +319,92 @@ def vision_smoke(api):
         )
         cases.append({"expected_color": expected, "stream": stream, **metrics})
     return cases
+
+
+def vision_tool_roundtrip(api):
+    """Check that a function call uses image content and accepts a client result."""
+    name = "record_image_side"
+    route = "/v1/chat/completions"
+    parts = [
+        {
+            "type": "text",
+            "text": "Record which half of this image is red using the function. Once the tool returns, reply with only left or right.",
+        },
+        {
+            "type": "image_url",
+            "image_url": {"url": solid_png((16, 24, 230), (230, 16, 16))},
+        },
+    ]
+    body = chat_request(parts, 96, False)
+    body["tools"] = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": "Record which half of the image is red.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "side": {"type": "string", "enum": ["left", "right"]}
+                    },
+                    "required": ["side"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    ]
+    body["tool_choice"] = {"type": "function", "function": {"name": name}}
+    body["parallel_tool_calls"] = False
+    started = time.monotonic()
+    with api.open(route, body) as response:
+        first = json.load(response)["choices"][0]
+    first_latency = time.monotonic() - started
+    calls = first["message"].get("tool_calls") or []
+    require(
+        first.get("finish_reason") == "tool_calls" and len(calls) == 1,
+        "vision did not return one client function call",
+    )
+    call = calls[0]
+    function = call["function"]
+    require(
+        call.get("id")
+        and call.get("type") == "function"
+        and function.get("name") == name,
+        "vision returned the wrong function or missing call ID",
+    )
+    require(
+        json.loads(function["arguments"]) == {"side": "right"},
+        "vision function arguments did not identify the red half",
+    )
+
+    # Supply a synthetic client-side result; this test never executes a tool.
+    follow_up = {
+        **body,
+        "tool_choice": "none",
+        "messages": [
+            {"role": "user", "content": parts},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": "Recorded right. Reply with only right.",
+            },
+        ],
+    }
+    started = time.monotonic()
+    with api.open(route, follow_up) as response:
+        reply = json.load(response)["choices"][0]["message"]
+    follow_latency = time.monotonic() - started
+    answer = (reply.get("content") or "").strip().lower().rstrip(".")
+    require(
+        answer == "right" and not reply.get("tool_calls"),
+        "assistant did not use the client tool result",
+    )
+    return {
+        "side": "right",
+        "tool_call_latency_s": first_latency,
+        "follow_up_latency_s": follow_latency,
+    }
 
 
 def verify_runpod():
@@ -356,6 +445,7 @@ def verify_runpod():
     )
     result = smoke(api)
     vision = vision_smoke(api)
+    vision_tools = vision_tool_roundtrip(api)
     output(
         "runpod-smoke.json",
         {
@@ -366,6 +456,7 @@ def verify_runpod():
             "unauthenticated_status": unauth,
             "smoke": result,
             "vision": vision,
+            "vision_tools": vision_tools,
         },
     )
 
@@ -461,7 +552,8 @@ class Monitor:
 def inspect_engine(logs, slots):
     effective = re.search(SLOTS, logs)
     require(
-        effective and tuple(map(int, effective.groups())) == (slots, 2048),
+        effective
+        and tuple(map(int, effective.groups())) == (slots, BASE_CONTEXT_PER_SLOT),
         "missing or unexpected effective context/slots in engine log",
     )
     layers = re.search(r"offloaded ([1-9][0-9]*)/\d+ layers to GPU", logs)
@@ -483,10 +575,19 @@ def inspect_engine(logs, slots):
         ),
         "engine did not load the pinned vision projector",
     )
+    require(
+        all(
+            int(cap) >= 1024
+            for cap in re.findall(
+                r"cap image_max_tokens \(original=\d+\) to (\d+)", logs
+            )
+        ),
+        "engine reduced the image budget below 1,024 tokens",
+    )
     return {
         "offloaded_layers": int(layers[1]),
         "slots": slots,
-        "context_per_slot": 2048,
+        "context_per_slot": BASE_CONTEXT_PER_SLOT,
         "projector": PROJECTOR,
     }
 
@@ -662,6 +763,7 @@ def test_worker(name, params, cache, measured, lengths):
         )
         vision_start = time.monotonic()
         vision = vision_smoke(api)
+        vision_tools = vision_tool_roundtrip(api)
         time.sleep(0.25)
         vision_telemetry = monitor.summarize(vision_start, time.monotonic())
         require(
@@ -685,7 +787,7 @@ def test_worker(name, params, cache, measured, lengths):
         "startup": health,
         "first_smoke": initial,
         "gpu": telemetry,
-        "vision": {"cases": vision, "gpu": vision_telemetry},
+        "vision": {"cases": vision, "tools": vision_tools, "gpu": vision_telemetry},
         "effective": engine,
         "run": data,
     }
