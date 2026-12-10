@@ -137,15 +137,22 @@ func checkGPU(ctx context.Context) error {
 		return fmt.Errorf("cannot query NVIDIA GPU (requires the container GPU runtime): %w", err)
 	}
 	line := strings.TrimSpace(string(out))
+	log.Printf("GPU probe: %q engine_commit=%s", line, engineRevision)
 	fields := strings.Split(line, ",")
 	if strings.Contains(line, "\n") || len(fields) != 3 {
-		return errors.New("exactly one NVIDIA GPU must be visible")
+		return errors.New("expected one visible NVIDIA GPU with name, memory, and driver information")
 	}
 	mib, err := strconv.Atoi(strings.TrimSpace(fields[1]))
-	if err != nil || mib < 22000 || mib > 25000 {
-		return errors.New("expected a single NVIDIA 24 GB-class GPU")
+	if err != nil {
+		return fmt.Errorf("NVIDIA GPU %q did not report memory.total in MiB: %w", strings.TrimSpace(fields[0]), err)
 	}
-	log.Printf("GPU (%s) engine_commit=%s", line, engineRevision)
+	// Runpod labels capacity in GB; nvidia-smi reports whole MiB. Round the
+	// decimal 24 GB floor up to the next whole MiB without imposing a maximum.
+	const bytesPerMiB = 1 << 20
+	const minVRAMMiB = (24_000_000_000 + bytesPerMiB - 1) / bytesPerMiB
+	if mib < minVRAMMiB {
+		return fmt.Errorf("NVIDIA GPU %q reports %d MiB VRAM; need at least 24 GB (%d MiB)", strings.TrimSpace(fields[0]), mib, minVRAMMiB)
+	}
 	return nil
 }
 
