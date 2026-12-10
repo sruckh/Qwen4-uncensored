@@ -421,10 +421,8 @@ func chatBody(w http.ResponseWriter, r *http.Request, alias string, contextPerSl
 		}
 		return nil, 400, errors.New("expected a JSON object")
 	}
-	for k := range fields {
-		if !oneOf(k, "model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "min_p", "seed", "stop", "frequency_penalty", "presence_penalty", "n", "cache_prompt", "ignore_eos") {
-			return nil, 400, errors.New("unsupported chat request field")
-		}
+	if err := normalizeChatFields(fields); err != nil {
+		return nil, 400, err
 	}
 	var name string
 	if json.Unmarshal(fields["model"], &name) != nil || name != alias {
@@ -466,6 +464,75 @@ func chatBody(w http.ResponseWriter, r *http.Request, alias string, contextPerSl
 	fields["max_tokens"] = json.RawMessage(strconv.Itoa(max))
 	data, err = json.Marshal(fields)
 	return data, 400, err
+}
+
+// OpenAI clients may attach metadata and provider-specific options to a
+// completion. Only pass known inference fields to llama.cpp, whose API also
+// accepts engine extensions we do not expose. Never silently drop media inputs.
+func normalizeChatFields(fields map[string]json.RawMessage) error {
+	for key, value := range fields {
+		if !oneOf(key, "model", "messages") && string(value) == "null" {
+			delete(fields, key)
+			continue
+		}
+		switch key {
+		case "model", "messages", "stream", "max_tokens", "max_completion_tokens", "temperature",
+			"top_p", "top_k", "min_p", "seed", "stop", "frequency_penalty", "presence_penalty", "n", "cache_prompt", "ignore_eos":
+			// These fields are supported by our chat API.
+		case "stream_options":
+			var opts struct {
+				IncludeUsage *bool `json:"include_usage"`
+			}
+			if err := json.Unmarshal(value, &opts); err != nil {
+				return errors.New("stream_options must be an object with optional boolean include_usage")
+			}
+			if opts.IncludeUsage == nil {
+				delete(fields, key)
+			} else {
+				fields[key] = json.RawMessage(`{"include_usage":` + strconv.FormatBool(*opts.IncludeUsage) + `}`)
+			}
+		case "modalities":
+			var modes []string
+			if err := json.Unmarshal(value, &modes); err != nil || (len(modes) != 0 && (len(modes) != 1 || modes[0] != "text")) {
+				return errors.New("modalities supports only text output; images belong in messages[].content")
+			}
+			delete(fields, key)
+		case "response_format":
+			var output struct {
+				Type       string          `json:"type"`
+				Schema     json.RawMessage `json:"schema"`
+				JSONSchema json.RawMessage `json:"json_schema"`
+			}
+			if err := json.Unmarshal(value, &output); err != nil || !oneOf(output.Type, "text", "json_object") ||
+				(len(output.Schema) != 0 && string(output.Schema) != "null") || (len(output.JSONSchema) != 0 && string(output.JSONSchema) != "null") {
+				return errors.New("response_format supports text or json_object without a custom schema")
+			}
+			if output.Type == "text" {
+				delete(fields, key)
+			} else {
+				fields[key] = json.RawMessage(`{"type":"json_object"}`)
+			}
+		case "tools", "functions":
+			var tools []json.RawMessage
+			if err := json.Unmarshal(value, &tools); err != nil || len(tools) != 0 {
+				return fmt.Errorf("%s: tool calling is not supported", key)
+			}
+			delete(fields, key)
+		case "tool_choice", "function_call":
+			var mode string
+			if err := json.Unmarshal(value, &mode); err != nil || !oneOf(mode, "auto", "none") {
+				return fmt.Errorf("%s: tool calling is not supported", key)
+			}
+			delete(fields, key)
+		case "input", "prompt", "image", "images", "image_url", "input_image", "audio", "input_audio", "video", "input_video":
+			return fmt.Errorf("unsupported top-level field %q: use Chat Completions messages with text and inline image_url content parts", key)
+		case "web_search_options", "prediction":
+			return fmt.Errorf("unsupported chat request field %q", key)
+		default:
+			delete(fields, key)
+		}
+	}
+	return nil
 }
 
 func run(ctx context.Context, args []string) error {
