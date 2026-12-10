@@ -21,7 +21,7 @@ flowchart TD
     engine -.-> cache["Verified shards + F16 projector"]
 ```
 
-The gateway handles readiness and request validation; llama.cpp generates responses and streams them back through the same connection. Weights and the vision projector are verified and staged separately, so a ready worker doesn't fetch model files from the internet.
+The gateway handles readiness and request validation; llama.cpp generates responses and streams them back through the same connection. On startup the worker checks Runpod's managed Hugging Face cache first, then a verified local cache. Direct downloads are off unless you enable them.
 
 ## Quick start
 
@@ -36,9 +36,9 @@ export IMAGE=qwen4-runpod:v1.1.1
 export MODEL_CACHE=/path/to/local-ssd/qwen-models
 ```
 
-### 2. Stage the model
+### 2. Stage the model for local tests
 
-Create the cache outside the repository and make it writable to UID/GID `10001` for staging and readable to that UID for serving. [`model.lock.json`](model.lock.json) pins both shards and AtomicChat’s F16 vision projector by revision, size, and SHA-256. The three files total **44.55 GB** and are not bundled in the image.
+On Runpod, you can [use the managed model cache](#model-cache-and-bootstrap) instead. For local testing, create the cache outside the repository and make it writable to UID/GID `10001` for staging and readable to that UID for serving. [`model.lock.json`](model.lock.json) pins both shards and AtomicChat’s F16 vision projector by revision, size, and SHA-256. The three files total **44.55 GB** and are not bundled in the image.
 
 ```sh
 docker run --rm --mount "type=bind,source=$MODEL_CACHE,target=/models" \
@@ -72,9 +72,9 @@ These commands use the exported `IMAGE` and `MODEL_CACHE`, launch temporary loca
 
 ## Runpod setup
 
-1. After GPU qualification and deployment approval, push the verified image to your authorized registry and configure the worker using its **immutable digest**.
+1. Import this GitHub repository (branch `main`, root `Dockerfile`) or, if you manage the image yourself, deploy the verified image by its immutable digest.
 2. Choose a **Load Balancing** endpoint, not a queued `/run` or `/runsync` endpoint. Select one compatible 24 GB GPU per worker. For initial verification, set active workers and maximum workers to **1**.
-3. Attach the volume containing both `models/<revision>` and `models/.vision/<revision>`. Runpod Serverless mounts it at `/runpod-volume`; a separate Pod attached to the same volume normally mounts it at `/workspace` for staging.
+3. In Runpod's **Model** field, select `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` to use the managed cache. A separate volume isn't required when the managed cache has all three files. See [Model cache and bootstrap](#model-cache-and-bootstrap) for fallback options.
 4. Expose **HTTP port `8080`** and set the health check path to **`/ping`**. Leave the container entrypoint alone and don't expose llama.cpp’s loopback port `8081`.
 
 The image already supplies these values. You can set them explicitly in Runpod to match the endpoint configuration:
@@ -91,11 +91,20 @@ Keep Runpod authentication enabled. Set `RUNPOD_API_KEY` in the **client** envir
 <details>
 <summary>Optional worker settings</summary>
 
-- **Local SSD staging:** set `MODEL_SOURCE_CACHE=/runpod-volume/models` and point `MODEL_CACHE` at a writable local SSD directory. Budget for a full copy per worker and a longer first startup.
 - **Extra authentication:** set `WORKER_AUTH_TOKEN` as a secret and send it as `X-Worker-Token` if the endpoint forwards that header. Neither credential is passed to llama.cpp.
 - **Tuning:** see [`runpod.env.example`](runpod.env.example). Leave the starting settings alone until you have results on your target GPU.
 
 </details>
+
+### Model cache and bootstrap
+
+The worker checks sources in this order:
+
+1. **[Runpod managed cache](https://docs.runpod.io/serverless/endpoints/model-caching).** The worker discovers Hugging Face snapshots under `/runpod-volume/huggingface-cache/hub` (`HF_HUB_CACHE` overrides the path). It looks for the pinned revision first. Another cached revision is usable only if all three pinned files match their SHA-256 checksums. llama.cpp opens the two shards and projector directly from the snapshot. No extra copy or Hugging Face download is made. Runpod may cache all quantizations in the upstream repository; the worker only opens the three locked files.
+2. **Verified volume.** If the managed cache isn't usable, the worker checks `MODEL_CACHE` for receipts under `models/<revision>` and `models/.vision/<revision>` when using the default path. If `MODEL_SOURCE_CACHE` is set, it can also copy from a pre-staged verified volume to local SSD. A separate Pod mounted to the same network volume typically stages files at `/workspace/models` for the worker to read at `/runpod-volume/models`.
+3. **Opt-in worker download.** Set `MODEL_AUTO_STAGE=1` only if you want the worker to fetch missing pinned files directly from Hugging Face. Attach writable **persistent** storage at `MODEL_CACHE` with at least **55 GB free** for an empty cache. The Docker worker runs as UID/GID `10001`; that user needs write access for staging. No `HF_TOKEN` is needed by the worker for this public model. If Runpod needs a token for its managed Model feature, use the console's token field. A worker-side download may take longer and incur worker charges; it stays unready during bootstrap.
+
+A managed cache hit is checked by SHA-256 on first use. A successful check saves a small receipt under `MODEL_BOOTSTRAP_STATE` (default: `$MODEL_CACHE/.bootstrap`) when that path is writable. Later workers skip hashing only if that receipt still matches the pinned files and their metadata. Managed cache files are not modified. If no writable receipt storage is available, a managed hit still works, but later workers may verify it again. Every worker still loads llama.cpp before becoming ready.
 
 ## API examples
 
@@ -183,7 +192,7 @@ The baseline uses 256 tokens per image and a 512-token microbatch. Increasing th
 
 ## Troubleshooting
 
-- **“Verified model and projector required”** — Check the mount, UID/GID permissions, both receipts, and all three files. Re-run `stage-model` on the volume before serving.
+- **`model bootstrap failed`** — Check the `bootstrap:` log lines for the managed cache path, an incomplete snapshot, or a checksum mismatch. Confirm the Runpod Model field points to the exact AtomicChat repo. If using fallback staging, check the `MODEL_CACHE` mount, UID/GID permissions, free space, and both staged receipts.
 - **CUDA allocation failure** — Check the NVIDIA runtime, visibility of exactly one GPU, driver compatibility, and the profile. Start from the baseline before trying unqualified settings.
 - **Slow startup or erratic throughput** — Compare direct volume reads with an SSD copy and keep copy and startup time separate from warm throughput.
 - **Hosted `404` or an auth error** — Check endpoint type, the Load Balancer hostname, the `/v1` base path, and the Runpod key. Do not use a queued endpoint URL.

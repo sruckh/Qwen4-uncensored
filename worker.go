@@ -242,12 +242,9 @@ func supervise(ctx context.Context, status *atomic.Int32, root string, m model, 
 	if err != nil {
 		return err
 	}
-	paths, err := cachedBundle(root, m)
-	if source := os.Getenv("MODEL_SOURCE_CACHE"); errors.Is(err, os.ErrNotExist) && source != "" {
-		paths, err = stageBundleFromCache(startup, root, source, m)
-	}
+	paths, err := workerModel(startup, root, m)
 	if err != nil {
-		return fmt.Errorf("verified model and projector required (run stage-model): %w", err)
+		return fmt.Errorf("model bootstrap failed: %w", err)
 	}
 	args := p.args(m, paths, enginePort)
 	log.Printf("launching %s %q", engine, args)

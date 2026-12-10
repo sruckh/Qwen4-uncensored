@@ -190,6 +190,9 @@ func stageModel(ctx context.Context, root string, m model, open func(shard) (io.
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
+	if err := stagingSpace(root, m.Shards); err != nil {
+		return "", err
+	}
 	tmp, err := os.MkdirTemp(root, ".incoming-")
 	if err != nil {
 		return "", err
@@ -221,6 +224,23 @@ func stageModel(ctx context.Context, root string, m model, open func(shard) (io.
 		return "", err
 	}
 	return cachedModel(root, m)
+}
+
+// Check free space under the existing staging lock so a worker waiting for
+// another download does not mistake that worker's temporary files for a miss.
+func stagingSpace(root string, files []shard) error {
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(root, &fs); err != nil {
+		return err
+	}
+	var need uint64
+	for _, s := range files {
+		need += uint64(s.Bytes)
+	}
+	if free := fs.Bavail * uint64(fs.Bsize); free < need {
+		return fmt.Errorf("cache %s has %d bytes available; this entry needs %d before it can be staged", root, free, need)
+	}
+	return nil
 }
 
 func stageShard(ctx context.Context, path string, s shard, open func(shard) (io.ReadCloser, error)) error {
