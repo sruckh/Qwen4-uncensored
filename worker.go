@@ -78,7 +78,7 @@ func loadProfile() (profile, error) {
 		key                 string
 		fallback, low, high int
 	}{
-		{&p.Slots, "SLOTS", 2, 1, 8}, {&p.ContextPerSlot, "CONTEXT_PER_SLOT", 4096, 2048, 32768},
+		{&p.Slots, "SLOTS", 2, 1, 8}, {&p.ContextPerSlot, "CONTEXT_PER_SLOT", 8192, 2048, 32768},
 		{&p.Batch, "BATCH", 2048, 64, 4096}, {&p.UBatch, "UBATCH", 2048, 64, 4096},
 		{&p.ExpertCache, "EXPERT_CACHE_MIB", 0, 0, 16384}, {&p.Threads, "CPU_THREADS", 4, 1, 128},
 		{&p.ImageMinTokens, "IMAGE_MIN_TOKENS", 1024, 128, 2048},

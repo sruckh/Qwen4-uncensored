@@ -7,7 +7,7 @@
 [Quick start](#quick-start) · [Runpod setup](#runpod-setup) · [API examples](#api-examples) · [Verification](#verification-and-tuning)
 
 > [!NOTE]
-> **Runpod startup and text chat have been verified.** The higher-detail vision and function-calling profile still needs a live check with the target client. The bundled defaults are a starting point, not a measured throughput profile.
+> **Runpod startup, text chat, and image description have been verified with a live client.** The bundled defaults are a starting point, not a measured throughput profile.
 
 ## How requests flow
 
@@ -162,9 +162,18 @@ Set `stream: true` for server-sent events. For streaming token counts, also pass
 | Images | Up to 2 inline PNG or JPEG images |
 | Decoded size | 2 MiB per image |
 | Dimensions | 4,096 pixels per side; 4,194,304 pixels combined |
-| Baseline context | 4,096 tokens per slot, including text, images, tool definitions, and output |
-| Output budget | `max_tokens` / `max_completion_tokens` above the per-slot context is capped to `CONTEXT_PER_SLOT − 1`, not rejected |
+| Baseline context | 8,192 tokens per slot, including text, images, tool definitions, and output |
+| Output budget | 256 tokens when omitted; `max_tokens` / `max_completion_tokens` above the per-slot context is capped to `CONTEXT_PER_SLOT − 1`, not rejected |
 | Default image budget | 1,024 tokens per image; configurable up to 2,048 |
+| Concurrency | `2 × SLOTS` chat requests per worker (4 at baseline); more get `429` with `Retry-After: 1` |
+| Timeouts | 20 s to receive the whole request, including the body; 10 min per request at the worker |
+
+Other request rules enforced by the gateway:
+
+- `model` must be exactly the alias returned by `/v1/models`.
+- Send only one of `max_tokens` and `max_completion_tokens`; the value must be a positive integer.
+- `n` must be `1`. `response_format` accepts `text` or `json_object` without a custom schema, and `modalities` accepts only `text`.
+- Unrecognized fields, such as client metadata, are dropped before the request reaches llama.cpp. Top-level media fields (`image`, `audio`, `input`, and similar) are rejected rather than dropped.
 
 Remote image URLs, local file paths, audio, video, `/v1/responses`, and `/v1/embeddings` are not supported.
 
@@ -194,7 +203,7 @@ The baseline keeps routed experts on CPU, runs eligible compute on CUDA, and laz
 
 Use `selected_profile.overrides` in `.goals/throughput-qwen4.json` only after a passing run. Requalify when changing the GPU, host CPU/RAM, storage, model, or runtime. Test a local SSD copy before relying on mmap from a remote volume.
 
-The baseline uses `IMAGE_MIN_TOKENS=1024`, `IMAGE_MAX_TOKENS=1024`, `BATCH=2048`, `UBATCH=2048`, and `CONTEXT_PER_SLOT=4096`. Remove stale Runpod overrides from earlier builds (such as a 256-token image cap or 512-token batch) to use the new defaults. For more detail, try `IMAGE_MAX_TOKENS=2048`, `BATCH=4096`, `UBATCH=4096`, and `CONTEXT_PER_SLOT=6144` or more. Keep `UBATCH` at least twice `IMAGE_MAX_TOKENS` and `BATCH` at least `UBATCH`. Recheck VRAM headroom and latency before rolling out the larger profile. If the projector leaves too little GPU headroom, test `MMPROJ_OFFLOAD=off make verify-gpu` and compare image latency.
+The baseline uses `IMAGE_MIN_TOKENS=1024`, `IMAGE_MAX_TOKENS=1024`, `BATCH=2048`, `UBATCH=2048`, and `CONTEXT_PER_SLOT=8192`. Remove stale Runpod overrides from earlier builds (such as a 256-token image cap, a 512-token batch, or `CONTEXT_PER_SLOT=4096`) to use the new defaults. For more detail, try `IMAGE_MAX_TOKENS=2048`, `BATCH=4096`, and `UBATCH=4096`; the default context already fits two 2,048-token images. Keep `UBATCH` at least twice `IMAGE_MAX_TOKENS`, `BATCH` at least `UBATCH`, and `CONTEXT_PER_SLOT` (2,048–32,768) above twice `IMAGE_MAX_TOKENS`; the worker refuses to start otherwise. llama.cpp allocates `SLOTS × CONTEXT_PER_SLOT` tokens of KV cache (16,384 at baseline), so raising the context raises VRAM use. Recheck VRAM headroom and latency before rolling out the larger profile. If the projector leaves too little GPU headroom, test `MMPROJ_OFFLOAD=off make verify-gpu` and compare image latency.
 
 </details>
 
@@ -203,6 +212,7 @@ The baseline uses `IMAGE_MIN_TOKENS=1024`, `IMAGE_MAX_TOKENS=1024`, `BATCH=2048`
 - **`model bootstrap failed`** — Check the `bootstrap:` log lines for the managed cache path, an incomplete snapshot, or a checksum mismatch. Confirm the Runpod Model field points to the exact AtomicChat repo. If using fallback staging, check the `MODEL_CACHE` mount, UID/GID permissions, free space, and both staged receipts.
 - **CUDA allocation failure** — Check the NVIDIA runtime, visibility of exactly one GPU, driver compatibility, and the profile. Start from the baseline before trying unqualified settings.
 - **Slow startup or erratic throughput** — Compare direct volume reads with an SSD copy and keep copy and startup time separate from warm throughput.
+- **`400` or `413` from chat** — The message names the failed check (model alias, image format or size, tool schema, or token limit). Image chat that fails while text works is usually an image limit or a client-side model ID mismatch, not missing vision support.
 - **Hosted `404` or an auth error** — Check endpoint type, the Load Balancer hostname, the `/v1` base path, and the Runpod key. Do not use a queued endpoint URL.
 
 [AtomicChat model card](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · [llama.cpp v1.1.1 server reference](https://github.com/ggml-org/llama.cpp/blob/v1.1.1/tools/server/README.md) · [Runpod Load Balancing](https://docs.runpod.io/serverless/load-balancing/overview)
