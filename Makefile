@@ -1,4 +1,4 @@
-IMAGE ?= qwen4-runpod:v1.1.1
+IMAGE ?= qwen4-basalt:v0.10.0
 PLATFORM := linux/amd64
 
 .PHONY: check build verify-gpu benchmark verify-runpod

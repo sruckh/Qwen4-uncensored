@@ -25,27 +25,24 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / ".goals"
 MODEL_LOCK = json.loads((ROOT / "model.lock.json").read_text())
 ALIAS = MODEL_LOCK["alias"]
-PROJECTOR = MODEL_LOCK["projector"]["name"]
-COMMIT = "1579b02545274244eb159d204218d8dfab37baf0"
-IMAGE = os.getenv("IMAGE", "qwen4-runpod:v1.1.1")
-SLOTS = "initializing, n_slots = (\\d+), n_ctx_slot = (\\d+), kv_unified = 'false'"
+COMMIT = "a4cfc94f798402d9895a55a68fdd3fafcc6ec429"
+IMAGE = os.getenv("IMAGE", "qwen4-basalt:v0.10.0")
 SHAPES = ((512, 128), (1536, 256))
-CONCURRENCIES = (1, 2)
+CONCURRENCIES = (1, 4)
 REPEATS = 3
-REQUESTS = 6
-MIN_FREE_MIB = 1024
-BASE_CONTEXT_PER_SLOT = 8192
+REQUESTS = 8
+# Basalt fills the card with experts and KV on purpose and keeps 544 MiB back;
+# a request's scratch comes out of that.
+MIN_FREE_MIB = 256
+MIN_VRAM_MIB = 30518  # 32 GB
+MAX_CONTEXT = 252144
+LONG_PROMPT_TOKENS = 245000
 PROFILES = {
     "baseline": {},
-    "gpu-experts": {"CPU_MOE_LAYERS": "32"},
-    "expert-cache": {"EXPERT_CACHE_MIB": "2048"},
-    "kv-slots": {
-        "SLOTS": "4",
-        "FLASH_ATTN": "on",
-        "CACHE_K": "q8_0",
-        "CACHE_V": "q8_0",
-        "BATCH": "4096",
-    },
+    "mtp-full-window": {"MTP_WINDOW": "0"},
+    "kv-nvfp4": {"KV_CACHE": "nvfp4"},
+    "slots-8": {"MAX_RUNNING": "8"},
+    "spec-6": {"SPEC": "6"},
 }
 PARAGRAPHS = (
     "A library volunteer checks the returned books for loose pages. They record the item number and set damaged books aside for repair.",
@@ -143,7 +140,7 @@ class API:
         raise VerificationError(f"worker never ready (health transitions {codes})")
 
 
-def chat_request(prompt, maximum, stream, benchmark=False):
+def chat_request(prompt, maximum, stream):
     body = {
         "model": ALIAS,
         "messages": [{"role": "user", "content": prompt}],
@@ -151,12 +148,9 @@ def chat_request(prompt, maximum, stream, benchmark=False):
         "temperature": 0,
         "seed": 41,
         "stream": stream,
-        "cache_prompt": False,
     }
     if stream:
         body["stream_options"] = {"include_usage": True}
-    if benchmark:
-        body["ignore_eos"] = True
     return body
 
 
@@ -197,17 +191,19 @@ def request_chat(
     prompt,
     maximum=64,
     stream=False,
-    benchmark=False,
     expected_prompt=None,
     barrier=None,
     content: list[str] | None = None,
+    timeout=90,
 ) -> RequestMetrics:
     if barrier:
         barrier.wait(timeout=10)
     started = time.monotonic()
     try:
         with api.open(
-            "/v1/chat/completions", chat_request(prompt, maximum, stream, benchmark)
+            "/v1/chat/completions",
+            chat_request(prompt, maximum, stream),
+            timeout=timeout,
         ) as res:
             if stream:
                 finish, ttft, usage = read_stream(res, started, content)
@@ -234,8 +230,8 @@ def request_chat(
             f"expected prompt near {expected_prompt}, got {inp}",
         )
         require(
-            out == maximum and finish == "length",
-            f"expected {maximum} output tokens capped by length, got {out}/{finish}",
+            out >= maximum // 2,
+            f"expected a reply near {maximum} tokens, got {out}/{finish}",
         )
     return {
         "prompt_tokens": inp,
@@ -257,7 +253,7 @@ def smoke(api):
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         barrier = threading.Barrier(2)
         futures = [
-            executor.submit(request_chat, api, prompt, 64, True, True, None, barrier)
+            executor.submit(request_chat, api, prompt, 64, True, None, barrier)
             for prompt in (
                 "Name several ways to keep a kitchen organized.",
                 "Describe the stages of a growing flower.",
@@ -269,6 +265,34 @@ def smoke(api):
         "smoke requests did not overlap",
     )
     return {"regular": regular, "overlapping_sse": streams}
+
+
+def long_context_smoke(api):
+    """Recall facts from the start and middle of a nearly full context."""
+    corpus = " ".join(PARAGRAPHS)
+    probe = request_chat(api, corpus, 16)["prompt_tokens"]
+    # The chat template adds a few dozen tokens to the probe, so this estimate
+    # lands slightly under the target, never over the context.
+    copies = LONG_PROMPT_TOKENS // probe
+    blocks = [f"Section {i}. {corpus}" for i in range(copies)]
+    blocks[1] += " The blue locker code is 48213."
+    blocks[copies // 2] += " The green locker code is 90657."
+    prompt = (
+        "\n".join(blocks)
+        + "\nGive the blue locker code, then the green locker code. Reply with only the two numbers."
+    )
+    content: list[str] = []
+    metrics = request_chat(api, prompt, 32, True, content=content, timeout=600)
+    answer = "".join(content)
+    require(
+        metrics["prompt_tokens"] >= LONG_PROMPT_TOKENS * 0.9,
+        f"long prompt was only {metrics['prompt_tokens']} tokens",
+    )
+    require(
+        re.findall(r"\d+", answer) == ["48213", "90657"],
+        f"long-context recall failed at {metrics['prompt_tokens']} tokens",
+    )
+    return metrics
 
 
 def solid_png(
@@ -446,6 +470,7 @@ def verify_runpod():
     result = smoke(api)
     vision = vision_smoke(api)
     vision_tools = vision_tool_roundtrip(api)
+    long_context = long_context_smoke(api)
     output(
         "runpod-smoke.json",
         {
@@ -457,6 +482,7 @@ def verify_runpod():
             "smoke": result,
             "vision": vision,
             "vision_tools": vision_tools,
+            "long_context": long_context,
         },
     )
 
@@ -486,9 +512,10 @@ def gpu_hardware():
             "no usable nvidia-smi; this check requires an authorized NVIDIA GPU host"
         ) from exc
     rows = hardware.splitlines()
+    fields = [x.strip() for x in rows[0].split(",")] if len(rows) == 1 else []
     require(
-        len(rows) == 1 and 22000 <= int(rows[0].split(",")[1]) <= 25000,
-        "need one NVIDIA 24 GB-class GPU",
+        len(fields) == 4 and int(fields[1]) >= MIN_VRAM_MIB and fields[2] == "12.0",
+        "need one NVIDIA Blackwell GPU (compute capability 12.0) with 32 GB or more",
     )
     return {
         "gpu": rows[0],
@@ -549,46 +576,46 @@ class Monitor:
         self.stream.close()
 
 
-def inspect_engine(logs, slots):
-    effective = re.search(SLOTS, logs)
-    require(
-        effective
-        and tuple(map(int, effective.groups())) == (slots, BASE_CONTEXT_PER_SLOT),
-        "missing or unexpected effective context/slots in engine log",
+def engine_metrics(container_id):
+    """Read Basalt's own figures from inside the container; the gateway hides them."""
+    fetch = (
+        "import urllib.request as u;"
+        "r=u.Request('http://127.0.0.1:8081/metrics',headers={'Accept':'application/json'});"
+        "print(u.urlopen(r,timeout=10).read().decode())"
     )
-    layers = re.search(r"offloaded ([1-9][0-9]*)/\d+ layers to GPU", logs)
-    if (
-        not layers
-        or not re.search(r"CUDA0\s+model buffer size\s*=\s*[1-9]", logs)
-        or not re.search(r"CUDA0\s+compute buffer size\s*=\s*[1-9]", logs)
-    ):
-        raise VerificationError("engine did not show CUDA model weights and compute")
+    return json.loads(
+        command("docker", "exec", container_id, "python3", "-I", "-c", fetch)
+    )
+
+
+def inspect_engine(metrics, logs):
+    engine = metrics["engine"]
     require(
-        not re.search(
-            r"out of memory|CUDA error:|failed to allocate", logs, re.IGNORECASE
-        ),
+        engine.get("max_context") == MAX_CONTEXT,
+        f"engine context is {engine.get('max_context')}, expected {MAX_CONTEXT}",
+    )
+    asked, granted = (
+        engine.get("batch_slots_asked"),
+        engine.get("batch_slots_granted"),
+    )
+    require(
+        granted and granted == asked,
+        f"engine granted {granted} of {asked} slots: {engine.get('batch_slots_reason')}",
+    )
+    require(
+        not re.search(r"out of memory|CUDA error", logs, re.IGNORECASE),
         "OOM or CUDA failure in engine log",
     )
+    # Any expert in RAM means the KV pool displaced it and decode is slower.
     require(
-        re.search(
-            r"loaded multimodal model, '[^'\n]*" + re.escape(PROJECTOR) + "'", logs
-        ),
-        "engine did not load the pinned vision projector",
-    )
-    require(
-        all(
-            int(cap) >= 1024
-            for cap in re.findall(
-                r"cap image_max_tokens \(original=\d+\) to (\d+)", logs
-            )
-        ),
-        "engine reduced the image budget below 1,024 tokens",
+        not engine.get("ram_experts_mib"),
+        f"{engine.get('ram_experts_mib')} MiB of experts are in RAM, not on the GPU",
     )
     return {
-        "offloaded_layers": int(layers[1]),
-        "slots": slots,
-        "context_per_slot": BASE_CONTEXT_PER_SLOT,
-        "projector": PROJECTOR,
+        "slots": granted,
+        "max_context": MAX_CONTEXT,
+        "kv_capacity_tokens": metrics["live"]["kv"]["capacity_tokens"],
+        "ram_experts_mib": engine.get("ram_experts_mib"),
     }
 
 
@@ -655,7 +682,7 @@ def fixture_prompt(words, i):
     return (
         lead
         + " ".join(corpus.split()[:words])
-        + "\nDescribe how people make and check observations in these examples."
+        + "\nWrite a detailed 600-word essay on how people make and check observations in these examples."
     )
 
 
@@ -664,9 +691,7 @@ def calibrate(api):
     for target, _ in SHAPES:
         words = int(target * 0.75)
         for _ in range(5):
-            result = request_chat(
-                api, fixture_prompt(words, 0), 16, stream=False, benchmark=True
-            )
+            result = request_chat(api, fixture_prompt(words, 0), 16)
             actual = result["prompt_tokens"]
             if abs(actual - target) <= 8:
                 break
@@ -704,7 +729,6 @@ def measure(api, lengths):
                             fixture_prompt(lengths[target], repeat * REQUESTS + i + 10),
                             maximum,
                             True,
-                            True,
                             target,
                         )
                         for i in range(REQUESTS)
@@ -725,8 +749,8 @@ def measure(api, lengths):
 
 
 def score(groups):
-    primary = [x for x in groups if x["concurrency"] == 2]
-    secondary = [x for x in groups if x["concurrency"] == 1]
+    primary = [x for x in groups if x["concurrency"] == CONCURRENCIES[-1]]
+    secondary = [x for x in groups if x["concurrency"] == CONCURRENCIES[0]]
 
     def composite(rows):
         return statistics.mean(
@@ -759,16 +783,17 @@ def test_worker(name, params, cache, measured, lengths):
         telemetry = monitor.summarize(started, time.monotonic())
         require(
             telemetry["min_free_vram_mib"] >= MIN_FREE_MIB,
-            "text workload left less than 1,024 MiB sampled free VRAM",
+            f"text workload left less than {MIN_FREE_MIB} MiB sampled free VRAM",
         )
         vision_start = time.monotonic()
         vision = vision_smoke(api)
         vision_tools = vision_tool_roundtrip(api)
+        long_context = long_context_smoke(api)
         time.sleep(0.25)
         vision_telemetry = monitor.summarize(vision_start, time.monotonic())
         require(
             vision_telemetry["min_free_vram_mib"] >= MIN_FREE_MIB,
-            "vision workload left less than 1,024 MiB sampled free VRAM",
+            f"vision and long-context work left less than {MIN_FREE_MIB} MiB sampled free VRAM",
         )
         logs = subprocess.run(
             ["docker", "logs", cid],
@@ -777,9 +802,7 @@ def test_worker(name, params, cache, measured, lengths):
             timeout=30,
             text=True,
         )
-        engine = inspect_engine(
-            logs.stdout + logs.stderr, int(params.get("SLOTS", "2"))
-        )
+        engine = inspect_engine(engine_metrics(cid), logs.stdout + logs.stderr)
     result = {
         "name": name,
         "overrides": params,
@@ -788,6 +811,7 @@ def test_worker(name, params, cache, measured, lengths):
         "first_smoke": initial,
         "gpu": telemetry,
         "vision": {"cases": vision, "tools": vision_tools, "gpu": vision_telemetry},
+        "long_context": long_context,
         "effective": engine,
         "run": data,
     }
@@ -802,7 +826,6 @@ def gpu_checks(benchmark):
         "status": "incomplete",
         "engine_commit": COMMIT,
         "model": ALIAS,
-        "vision_projector": PROJECTOR,
         "profiles": profiles_report,
     }
     evidence = "throughput-qwen4.json" if benchmark else "gpu-smoke-qwen4.json"
@@ -813,13 +836,9 @@ def gpu_checks(benchmark):
             "set MODEL_CACHE to the absolute local path of the verified cache root",
         )
         cache = Path(os.environ["MODEL_CACHE"]).resolve(strict=True)
-        model_revision = MODEL_LOCK["revision"]
-        vision_cache = cache / ".vision" / model_revision
         require(
-            (cache / model_revision / "verified.json").is_file()
-            and (vision_cache / "verified.json").is_file()
-            and (vision_cache / PROJECTOR).is_file(),
-            "run stage-model on MODEL_CACHE to stage weights and the pinned projector before GPU checks",
+            (cache / MODEL_LOCK["revision"] / "verified.json").is_file(),
+            "run stage-model on MODEL_CACHE to stage the pinned pack before GPU checks",
         )
         report["cache_filesystem"] = command("stat", "-f", "-c", "%T", str(cache))
         report["cache_disk"] = (
@@ -839,14 +858,11 @@ def gpu_checks(benchmark):
             IMAGE,
         )
         require(
-            rev == COMMIT, "image does not advertise the pinned v1.1.1 source revision"
+            rev == COMMIT, "image does not advertise the pinned Basalt v0.10.0 revision"
         )
         profiles = PROFILES if benchmark else {"baseline": {}, "baseline-restart": {}}
-        projector_mode = os.getenv("MMPROJ_OFFLOAD", "on")
-        require(projector_mode in ("on", "off"), "MMPROJ_OFFLOAD must be on or off")
         lengths = None
-        for name, settings in profiles.items():
-            params = {"MMPROJ_OFFLOAD": projector_mode, **settings}
+        for name, params in profiles.items():
             print(f"checking profile {name}", flush=True)
             try:
                 data, lengths = test_worker(name, params, cache, benchmark, lengths)
@@ -895,8 +911,7 @@ def gpu_checks(benchmark):
                 "repeats": REPEATS,
                 "requests_per_repeat": REQUESTS,
                 "min_free_vram_mib": MIN_FREE_MIB,
-                "cache_prompt": False,
-                "reasoning": "off",
+                "reasoning": "none",
                 "one_gpu_one_worker": True,
             }
         report["status"] = "passed"

@@ -15,11 +15,8 @@ import (
 
 func bootstrapFixture() (model, map[string]string) {
 	m, blobs := fixtureModel()
-	m.Repo = "TestOrg/Test-GGUF"
+	m.Repo = "TestOrg/Test-Pack"
 	m.Revision = strings.Repeat("a", 40)
-	const name, content = "projector.gguf", "GGUF:projector"
-	m.Projector = shard{Name: name, Bytes: int64(len(content)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(content)))}
-	blobs[name] = content
 	return m, blobs
 }
 
@@ -57,7 +54,7 @@ func TestBootstrapPrefersRunpodCacheAndReusesReceipt(t *testing.T) {
 	ctx := context.Background()
 	m, blobs := bootstrapFixture()
 	hub, local, state := t.TempDir(), t.TempDir(), t.TempDir()
-	if _, err := stageBundle(ctx, local, m, func(s shard) (io.ReadCloser, error) {
+	if _, err := stageModel(ctx, local, m, func(s shard) (io.ReadCloser, error) {
 		return io.NopCloser(strings.NewReader(blobs[s.Name])), nil
 	}); err != nil {
 		t.Fatal(err)
@@ -67,10 +64,10 @@ func TestBootstrapPrefersRunpodCacheAndReusesReceipt(t *testing.T) {
 		t.Fatalf("unexpected download of %s", s.Name)
 		return nil, nil
 	}}
-	want := modelPaths{Weights: filepath.Join(snapshot, m.Shards[0].Name), Projector: filepath.Join(snapshot, m.Projector.Name)}
+	want := filepath.Join(snapshot, m.Shards[0].Name)
 	got, err := resolveModel(ctx, m, cfg)
 	if err != nil || got != want {
-		t.Fatalf("did not pick the managed snapshot: %+v, %v", got, err)
+		t.Fatalf("did not pick the managed snapshot: %q, %v", got, err)
 	}
 	marker := receiptFile(t, state)
 	before, err := os.Stat(marker)
@@ -79,7 +76,7 @@ func TestBootstrapPrefersRunpodCacheAndReusesReceipt(t *testing.T) {
 	}
 	got, err = resolveModel(ctx, m, cfg)
 	if err != nil || got != want {
-		t.Fatalf("warm start: %+v, %v", got, err)
+		t.Fatalf("warm start: %q, %v", got, err)
 	}
 	after, err := os.Stat(marker)
 	if err != nil || !os.SameFile(before, after) {
@@ -92,29 +89,30 @@ func TestManagedReceiptCannotHideModifiedOrMissingFiles(t *testing.T) {
 	m, blobs := bootstrapFixture()
 	hub, state := t.TempDir(), t.TempDir()
 	snapshot := fakeSnapshot(t, hub, m.Revision, m, blobs)
-	paths, err := managedBundle(ctx, hub, state, m)
+	first, err := managedBundle(ctx, hub, state, m)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = receiptFile(t, state)
-	info, err := os.Stat(paths.Projector)
+	second := filepath.Join(filepath.Dir(first), m.Shards[1].Name)
+	info, err := os.Stat(second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(paths.Projector, []byte(strings.Repeat("x", int(info.Size()))), 0644); err != nil {
+	if err := os.WriteFile(second, []byte(strings.Repeat("x", int(info.Size()))), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(paths.Projector, info.ModTime(), info.ModTime()); err != nil {
+	if err := os.Chtimes(second, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := managedBundle(ctx, hub, state, m); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
 		t.Fatalf("stale receipt accepted same-size corruption: %v", err)
 	}
-	if err := os.Remove(filepath.Join(snapshot, m.Projector.Name)); err != nil {
+	if err := os.Remove(filepath.Join(snapshot, m.Shards[1].Name)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := managedBundle(ctx, hub, state, m); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale receipt accepted missing projector: %v", err)
+		t.Fatalf("stale receipt accepted missing file: %v", err)
 	}
 }
 
@@ -135,8 +133,8 @@ func TestManagedSnapshotRefAndUnavailableWritableState(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := managedBundle(context.Background(), hub, state, m)
-	if err != nil || filepath.Dir(got.Weights) != snapshot {
-		t.Fatalf("should use identical bytes from cached main even without writable state: %+v, %v", got, err)
+	if err != nil || filepath.Dir(got) != snapshot {
+		t.Fatalf("should use identical bytes from cached main even without writable state: %q, %v", got, err)
 	}
 }
 
@@ -144,15 +142,15 @@ func TestManagedSnapshotRejectsBlobOutsideHub(t *testing.T) {
 	m, blobs := bootstrapFixture()
 	hub, outside := t.TempDir(), t.TempDir()
 	snapshot := fakeSnapshot(t, hub, m.Revision, m, blobs)
-	projector := filepath.Join(snapshot, m.Projector.Name)
-	if err := os.Remove(projector); err != nil {
+	target := filepath.Join(snapshot, m.Shards[1].Name)
+	if err := os.Remove(target); err != nil {
 		t.Fatal(err)
 	}
-	outsideFile := filepath.Join(outside, m.Projector.Name)
-	if err := os.WriteFile(outsideFile, []byte(blobs[m.Projector.Name]), 0644); err != nil {
+	outsideFile := filepath.Join(outside, m.Shards[1].Name)
+	if err := os.WriteFile(outsideFile, []byte(blobs[m.Shards[1].Name]), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outsideFile, projector); err != nil {
+	if err := os.Symlink(outsideFile, target); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := managedBundle(context.Background(), hub, "", m); err == nil || !strings.Contains(err.Error(), "outside HF_HUB_CACHE") {
@@ -160,34 +158,32 @@ func TestManagedSnapshotRejectsBlobOutsideHub(t *testing.T) {
 	}
 }
 
-func TestBootstrapDownloadIsOptInAndReusesStagedWeights(t *testing.T) {
+func TestBootstrapDownloadIsOptInAndSourceCacheIsPreferred(t *testing.T) {
 	ctx := context.Background()
 	m, blobs := bootstrapFixture()
 	cfg := bootstrapConfig{hubRoot: t.TempDir(), cacheRoot: t.TempDir(), sourceRoot: t.TempDir()}
 	if _, err := resolveModel(ctx, m, cfg); err == nil || !strings.Contains(err.Error(), "MODEL_AUTO_STAGE=1") {
 		t.Fatalf("missing cache should fail without automatic downloads: %v", err)
 	}
-	first, err := stageModel(ctx, cfg.cacheRoot, m, func(s shard) (io.ReadCloser, error) {
-		return io.NopCloser(strings.NewReader(blobs[s.Name])), nil
-	})
-	if err != nil {
+	open := func(s shard) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(blobs[s.Name])), nil }
+	if _, err := stageModel(ctx, cfg.sourceRoot, m, open); err != nil {
 		t.Fatal(err)
 	}
-	fetches := 0
 	cfg.fetch = func(s shard) (io.ReadCloser, error) {
-		fetches++
-		if s != m.Projector {
-			t.Fatalf("already verified shard was requested again: %s", s.Name)
-		}
-		return io.NopCloser(strings.NewReader(blobs[s.Name])), nil
+		t.Fatalf("downloaded %s despite a verified source cache", s.Name)
+		return nil, nil
 	}
-	paths, err := resolveModel(ctx, m, cfg)
-	if err != nil || fetches != 1 || paths.Weights != first {
-		t.Fatalf("expected projector-only fallback: %+v, fetches=%d, %v", paths, fetches, err)
+	path, err := resolveModel(ctx, m, cfg)
+	if err != nil || path != filepath.Join(cfg.cacheRoot, m.Revision, m.Shards[0].Name) {
+		t.Fatalf("expected a copy in MODEL_CACHE: %q, %v", path, err)
 	}
-	cfg.fetch = nil
-	if got, err := resolveModel(ctx, m, cfg); err != nil || got != paths {
-		t.Fatalf("could not start from bootstrap receipts after disabling downloads: %+v, %v", got, err)
+	cfg.fetch, cfg.sourceRoot = nil, ""
+	if got, err := resolveModel(ctx, m, cfg); err != nil || got != path {
+		t.Fatalf("could not start from the staged receipt: %q, %v", got, err)
+	}
+	cfg.cacheRoot, cfg.fetch = t.TempDir(), open
+	if _, err := resolveModel(ctx, m, cfg); err != nil {
+		t.Fatalf("opt-in download: %v", err)
 	}
 }
 
@@ -211,7 +207,7 @@ func TestBootstrapConcurrentWorkersDownloadEachFileOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if requests.Load() != 3 {
+	if requests.Load() != 2 {
 		t.Fatalf("expected one fetch for each artifact, got %d", requests.Load())
 	}
 }

@@ -26,22 +26,22 @@ type managedStamp struct {
 	ChangeTime syscall.Timespec
 }
 
-func managedBundle(ctx context.Context, hubRoot, stateRoot string, m model) (modelPaths, error) {
-	if len(m.Shards) == 0 || m.Projector.Name == "" {
-		return modelPaths{}, errors.New("model lock is missing weights or projector")
+func managedBundle(ctx context.Context, hubRoot, stateRoot string, m model) (string, error) {
+	if len(m.Shards) == 0 {
+		return "", errors.New("model lock lists no files")
 	}
 	hub, err := filepath.EvalSymlinks(hubRoot)
 	if err != nil {
-		return modelPaths{}, err
+		return "", err
 	}
 	hub, err = filepath.Abs(hub)
 	if err != nil {
-		return modelPaths{}, err
+		return "", err
 	}
 	repo := filepath.Join(hub, "models--"+strings.ReplaceAll(m.Repo, "/", "--"))
 	snapshots, err := os.ReadDir(filepath.Join(repo, "snapshots"))
 	if err != nil {
-		return modelPaths{}, err
+		return "", err
 	}
 	candidates := []string{m.Revision, managedMainRef(repo)}
 	for _, entry := range snapshots {
@@ -49,12 +49,12 @@ func managedBundle(ctx context.Context, hubRoot, stateRoot string, m model) (mod
 			candidates = append(candidates, entry.Name())
 		}
 	}
-	files := append(append([]shard(nil), m.Shards...), m.Projector)
+	files := m.Shards
 	seen := make(map[string]bool)
 	var missing, mismatch error
 	for _, rev := range candidates {
 		if err := ctx.Err(); err != nil {
-			return modelPaths{}, err
+			return "", err
 		}
 		if !isSnapshotHash(rev) || seen[rev] {
 			continue
@@ -73,20 +73,20 @@ func managedBundle(ctx context.Context, hubRoot, stateRoot string, m model) (mod
 			continue
 		}
 		log.Printf("bootstrap: using Runpod managed snapshot %s in place", rev)
-		// Keep the snapshot names and directory: llama.cpp discovers GGUF splits
-		// beside shard 1, whereas the blob names are content digests.
-		return modelPaths{Weights: filepath.Join(dir, m.Shards[0].Name), Projector: filepath.Join(dir, m.Projector.Name)}, nil
+		// Basalt finds the parts of a split pack by name, so keep the snapshot path
+		// instead of the content-addressed blob.
+		return filepath.Join(dir, m.Shards[0].Name), nil
 	}
 	if err := ctx.Err(); err != nil {
-		return modelPaths{}, err
+		return "", err
 	}
 	if mismatch != nil {
-		return modelPaths{}, fmt.Errorf("no matching snapshot for %s: %w", m.Repo, mismatch)
+		return "", fmt.Errorf("no matching snapshot for %s: %w", m.Repo, mismatch)
 	}
 	if missing != nil {
-		return modelPaths{}, fmt.Errorf("no complete snapshot for %s: %w", m.Repo, missing)
+		return "", fmt.Errorf("no complete snapshot for %s: %w", m.Repo, missing)
 	}
-	return modelPaths{}, fmt.Errorf("no cached snapshots for %s", m.Repo)
+	return "", fmt.Errorf("no cached snapshots for %s", m.Repo)
 }
 
 func isSnapshotHash(s string) bool {

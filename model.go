@@ -26,11 +26,10 @@ type shard struct {
 }
 
 type model struct {
-	Repo      string  `json:"repo"`
-	Revision  string  `json:"revision"`
-	Alias     string  `json:"alias"`
-	Shards    []shard `json:"shards"`
-	Projector shard   `json:"projector"`
+	Repo     string  `json:"repo"`
+	Revision string  `json:"revision"`
+	Alias    string  `json:"alias"`
+	Shards   []shard `json:"shards"`
 }
 
 func lockedModel() model {
@@ -65,7 +64,7 @@ func inspectShard(path string, s shard) (fileStamp, error) {
 }
 
 // The receipt is a fast path for a trusted, immutable cache, not authentication
-// of the filesystem. verify-model always rehashes both files.
+// of the filesystem. verify-model always rehashes every file.
 func cachedModel(root string, m model) (string, error) {
 	dir := filepath.Join(root, m.Revision)
 	p := filepath.Join(dir, "verified.json")

@@ -6,10 +6,10 @@ from email.message import Message
 from unittest.mock import Mock, patch
 
 from tools.verify import (
-    BASE_CONTEXT_PER_SLOT,
-    PROJECTOR,
+    MAX_CONTEXT,
     VerificationError,
     inspect_engine,
+    long_context_smoke,
     read_stream,
     score,
     stats,
@@ -65,7 +65,7 @@ class VerifyTests(unittest.TestCase):
 
     def test_primary_score_is_mean_of_workload_medians(self):
         groups = []
-        for concurrency in (1, 2):
+        for concurrency in (1, 4):
             for target in (512, 1536):
                 for offset in (0, 5, 100):
                     groups.append(
@@ -77,27 +77,46 @@ class VerifyTests(unittest.TestCase):
                         }
                     )
         totals = score(groups)
-        self.assertEqual(totals["score_output_tps"], 21.0)
+        self.assertEqual(totals["score_output_tps"], 37.0)
         self.assertEqual(totals["concurrency_1_output_tps"], 13.0)
 
-    def test_log_gate_rejects_reduced_context_cpu_fallback_and_oom(self):
-        good = (
-            f"srv init: initializing, n_slots = 2, n_ctx_slot = {BASE_CONTEXT_PER_SLOT}, kv_unified = 'false'\n"
-            "load_tensors: offloaded 40/41 layers to GPU\n"
-            "load_tensors: CUDA0 model buffer size = 15000.00 MiB\n"
-            "llama_context: CUDA0 compute buffer size = 435.15 MiB\n"
-            f"srv load_model: loaded multimodal model, '/models/.vision/{PROJECTOR}'\n"
-        )
-        self.assertEqual(inspect_engine(good, 2)["offloaded_layers"], 40)
-        for bad in (
-            good.replace(f"n_ctx_slot = {BASE_CONTEXT_PER_SLOT}", "n_ctx_slot = 1024"),
-            good + "cap image_max_tokens (original=1024) to 256 (n_ubatch = 512)",
-            good.replace("CUDA0", "CPU"),
-            good.replace(PROJECTOR, "unlocked.gguf"),
-            good + "CUDA error: out of memory",
+    def test_engine_gate_rejects_reduced_context_slots_spill_and_oom(self):
+        def metrics(**changes):
+            engine = {
+                "max_context": MAX_CONTEXT,
+                "batch_slots_asked": 4,
+                "batch_slots_granted": 4,
+                "ram_experts_mib": 0,
+                **changes,
+            }
+            return {"engine": engine, "live": {"kv": {"capacity_tokens": 504288}}}
+
+        self.assertEqual(inspect_engine(metrics(), "ready")["slots"], 4)
+        for bad, logs in (
+            (metrics(max_context=8192), ""),
+            (metrics(batch_slots_granted=2), ""),
+            (metrics(ram_experts_mib=900), ""),
+            (metrics(), "CUDA error: out of memory"),
         ):
             with self.assertRaises(VerificationError):
-                inspect_engine(bad, 2)
+                inspect_engine(bad, logs)
+
+    def test_long_context_requires_both_facts_and_a_long_prompt(self):
+        def respond(answer, tokens):
+            def fake(_api, prompt, *_args, content=None, **_kwargs):
+                if content is None:
+                    return {"prompt_tokens": 250}
+                self.assertIn("48213", prompt)
+                content.append(answer)
+                return {"prompt_tokens": tokens}
+
+            return patch("tools.verify.request_chat", side_effect=fake)
+
+        with respond("48213, 90657", 240000):
+            self.assertEqual(long_context_smoke(None)["prompt_tokens"], 240000)
+        for answer, tokens in (("48213", 240000), ("48213 90657", 9000)):
+            with respond(answer, tokens), self.assertRaises(VerificationError):
+                long_context_smoke(None)
 
     def test_vision_smoke_requires_image_dependent_answers(self):
         seen = []

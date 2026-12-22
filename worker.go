@@ -19,145 +19,20 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-const engine = "/app/llama-server"
-const engineRevision = "1579b02545274244eb159d204218d8dfab37baf0"
-const maxBody = 1 << 20
+// A 252,144-token prompt is roughly 1 MB of English and several times that in
+// escaped or non-Latin text.
+const maxBody = 8 << 20
 
 const (
 	starting int32 = iota
 	ready
 	failed
 )
-
-type profile struct {
-	Name, CPUMoE, Lazy, Flash, CacheK, CacheV, ProjectorOffload string
-	Slots, ContextPerSlot, Batch, UBatch, ExpertCache, Threads  int
-	ImageMinTokens, ImageMaxTokens                              int
-}
-
-func env(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func integer(key string, fallback, min, max int) (int, error) {
-	n, err := strconv.Atoi(env(key, strconv.Itoa(fallback)))
-	if err != nil || n < min || n > max {
-		return 0, fmt.Errorf("%s must be an integer in [%d,%d]", key, min, max)
-	}
-	return n, nil
-}
-
-func oneOf(v string, values ...string) bool {
-	for _, value := range values {
-		if value == v {
-			return true
-		}
-	}
-	return false
-}
-
-func loadProfile() (profile, error) {
-	p := profile{
-		Name: env("PROFILE", "baseline"), CPUMoE: env("CPU_MOE_LAYERS", "all"),
-		Lazy: env("PLE_LAZY", "on"), Flash: env("FLASH_ATTN", "auto"),
-		CacheK: env("CACHE_K", "f16"), CacheV: env("CACHE_V", "f16"),
-		ProjectorOffload: env("MMPROJ_OFFLOAD", "on"),
-	}
-	var err error
-	for _, x := range []struct {
-		dst                 *int
-		key                 string
-		fallback, low, high int
-	}{
-		{&p.Slots, "SLOTS", 2, 1, 8}, {&p.ContextPerSlot, "CONTEXT_PER_SLOT", 8192, 2048, 32768},
-		{&p.Batch, "BATCH", 2048, 64, 4096}, {&p.UBatch, "UBATCH", 2048, 64, 4096},
-		{&p.ExpertCache, "EXPERT_CACHE_MIB", 0, 0, 16384}, {&p.Threads, "CPU_THREADS", 4, 1, 128},
-		{&p.ImageMinTokens, "IMAGE_MIN_TOKENS", 1024, 128, 2048},
-		{&p.ImageMaxTokens, "IMAGE_MAX_TOKENS", 1024, 128, 2048},
-	} {
-		if *x.dst, err = integer(x.key, x.fallback, x.low, x.high); err != nil {
-			return p, err
-		}
-	}
-	if p.CPUMoE != "all" {
-		n, err := strconv.Atoi(p.CPUMoE)
-		if err != nil || n < 0 || n > 40 || (n == 0 && p.ExpertCache != 0) {
-			return p, errors.New("CPU_MOE_LAYERS must be all or 0..40; an expert cache requires CPU experts")
-		}
-	}
-	if p.UBatch > p.Batch || !oneOf(p.Lazy, "on", "auto", "off") || !oneOf(p.Flash, "on", "auto", "off") ||
-		!oneOf(p.CacheK, "f16", "q8_0") || !oneOf(p.CacheV, "f16", "q8_0") || (p.CacheV != "f16" && p.Flash != "on") {
-		return p, errors.New("invalid batch or cache configuration; UBATCH <= BATCH and quantized V requires FLASH_ATTN=on")
-	}
-	if !oneOf(p.ProjectorOffload, "on", "off") {
-		return p, errors.New("MMPROJ_OFFLOAD must be on or off")
-	}
-	if p.ImageMinTokens > p.ImageMaxTokens || p.ImageMaxTokens > p.UBatch/2 || p.ImageMaxTokens*maxImages >= p.ContextPerSlot {
-		return p, fmt.Errorf("invalid image budget: need IMAGE_MIN_TOKENS <= IMAGE_MAX_TOKENS <= UBATCH/2 and CONTEXT_PER_SLOT > %d * IMAGE_MAX_TOKENS (got min=%d max=%d ubatch=%d context=%d)", maxImages, p.ImageMinTokens, p.ImageMaxTokens, p.UBatch, p.ContextPerSlot)
-	}
-	return p, nil
-}
-
-func (p profile) args(m model, paths modelPaths, port int) []string {
-	a := []string{"-m", paths.Weights, "--mmproj", paths.Projector,
-		"--image-min-tokens", strconv.Itoa(p.ImageMinTokens), "--image-max-tokens", strconv.Itoa(p.ImageMaxTokens),
-		"--alias", m.Alias, "--host", "127.0.0.1", "--port", strconv.Itoa(port),
-		"--no-webui", "--no-agent", "--jinja", "--cont-batching", "--no-kv-unified", "--fit", "off", "--gpu-layers", "all",
-		"--load-mode", "mmap", "--lazy-mode", p.Lazy, "--override-tensor", `^per_layer_token_embd\.weight$=CPU`,
-		"--ctx-size", strconv.Itoa(p.Slots * p.ContextPerSlot), "--parallel", strconv.Itoa(p.Slots),
-		"--batch-size", strconv.Itoa(p.Batch), "--ubatch-size", strconv.Itoa(p.UBatch), "--flash-attn", p.Flash,
-		"--cache-type-k", p.CacheK, "--cache-type-v", p.CacheV, "--threads", strconv.Itoa(p.Threads),
-		"--threads-batch", strconv.Itoa(p.Threads), "--reasoning", "off"}
-	if p.CPUMoE == "all" {
-		a = append(a, "--cpu-moe")
-	} else {
-		a = append(a, "--n-cpu-moe", p.CPUMoE)
-	}
-	if p.ExpertCache != 0 {
-		a = append(a, "--moe-cache-mib", strconv.Itoa(p.ExpertCache))
-	}
-	if p.ProjectorOffload == "off" {
-		a = append(a, "--no-mmproj-offload")
-	} else {
-		a = append(a, "--mmproj-offload")
-	}
-	return a
-}
-
-func checkGPU(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits")
-	out, err := cmd.Output()
-	if err != nil {
-		return fmt.Errorf("cannot query NVIDIA GPU (requires the container GPU runtime): %w", err)
-	}
-	line := strings.TrimSpace(string(out))
-	log.Printf("GPU probe: %q engine_commit=%s", line, engineRevision)
-	fields := strings.Split(line, ",")
-	if strings.Contains(line, "\n") || len(fields) != 3 {
-		return errors.New("expected one visible NVIDIA GPU with name, memory, and driver information")
-	}
-	mib, err := strconv.Atoi(strings.TrimSpace(fields[1]))
-	if err != nil {
-		return fmt.Errorf("NVIDIA GPU %q did not report memory.total in MiB: %w", strings.TrimSpace(fields[0]), err)
-	}
-	// Runpod labels capacity in GB; nvidia-smi reports whole MiB. Round the
-	// decimal 24 GB floor up to the next whole MiB without imposing a maximum.
-	const bytesPerMiB = 1 << 20
-	const minVRAMMiB = (24_000_000_000 + bytesPerMiB - 1) / bytesPerMiB
-	if mib < minVRAMMiB {
-		return fmt.Errorf("NVIDIA GPU %q reports %d MiB VRAM; need at least 24 GB (%d MiB)", strings.TrimSpace(fields[0]), mib, minVRAMMiB)
-	}
-	return nil
-}
 
 func serve(ctx context.Context, root string, m model) error {
 	port, err := integer("PORT", 8080, 1, 65535)
@@ -182,7 +57,13 @@ func serve(ctx context.Context, root string, m model) error {
 	if err != nil {
 		return err
 	}
-	p, err := loadProfile()
+	gpuCtx, stopProbe := context.WithTimeout(ctx, 10*time.Second)
+	card, err := probeGPU(gpuCtx)
+	stopProbe()
+	if err != nil {
+		return err
+	}
+	p, err := loadProfile(card)
 	if err != nil {
 		return err
 	}
@@ -190,7 +71,7 @@ func serve(ctx context.Context, root string, m model) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var status atomic.Int32
-	public := gateway(&status, upstream, m.Alias, os.Getenv("WORKER_AUTH_TOKEN"), p.Slots*2, p.ContextPerSlot)
+	public := gateway(&status, upstream, m.Alias, os.Getenv("WORKER_AUTH_TOKEN"), p.Slots*2, p.Context)
 	ports := []int{port}
 	if port != healthPort {
 		ports = append(ports, healthPort)
@@ -222,7 +103,7 @@ func serve(ctx context.Context, root string, m model) error {
 				public.ServeHTTP(w, r)
 			})
 		}
-		s := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+		s := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 		servers = append(servers, s)
 		go func() { errs <- s.Serve(listener) }()
 	}
@@ -246,20 +127,15 @@ func supervise(ctx context.Context, status *atomic.Int32, root string, m model, 
 	defer status.Store(failed)
 	startup, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	gpuCtx, stop := context.WithTimeout(startup, 10*time.Second)
-	err := checkGPU(gpuCtx)
-	stop()
-	if err != nil {
-		return err
-	}
-	paths, err := workerModel(startup, root, m)
+	pack, err := workerModel(startup, root, m)
 	if err != nil {
 		return fmt.Errorf("model bootstrap failed: %w", err)
 	}
-	args := p.args(m, paths, enginePort)
+	args := p.args(m, pack, enginePort)
 	log.Printf("launching %s %q", engine, args)
 	cmd := exec.CommandContext(ctx, engine, args...)
-	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8",
+		"HOME=" + env("BASALT_HOME", "/tmp"), "PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1"}
 	for _, name := range []string{"LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"} {
 		if val, exists := os.LookupEnv(name); exists {
 			cmd.Env = append(cmd.Env, name+"="+val)
@@ -285,12 +161,12 @@ func supervise(ctx context.Context, status *atomic.Int32, root string, m model, 
 			<-done
 			return nil
 		case err := <-done:
-			return fmt.Errorf("llama-server stopped: %v", err)
+			return fmt.Errorf("basalt stopped: %v", err)
 		case <-deadline:
 			status.Store(failed)
 			_ = cmd.Process.Kill()
 			<-done
-			return fmt.Errorf("llama-server startup: %w", startup.Err())
+			return fmt.Errorf("basalt startup: %w", startup.Err())
 		case <-ticker.C:
 			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", enginePort), nil)
 			resp, err := client.Do(req)
@@ -314,7 +190,7 @@ func supervise(ctx context.Context, status *atomic.Int32, root string, m model, 
 	}
 }
 
-func gateway(status *atomic.Int32, target *url.URL, alias, secret string, active, contextPerSlot int) http.Handler {
+func gateway(status *atomic.Int32, target *url.URL, alias, secret string, active, maxContext int) http.Handler {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
@@ -383,7 +259,7 @@ func gateway(status *atomic.Int32, target *url.URL, alias, secret string, active
 				apiError(w, 429, "worker at capacity")
 				return
 			}
-			data, code, err := chatBody(w, r, alias, contextPerSlot)
+			data, code, err := chatBody(w, r, alias, maxContext)
 			if err != nil {
 				apiError(w, code, err.Error())
 				return
@@ -404,7 +280,7 @@ func apiError(w http.ResponseWriter, code int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": message, "code": code}})
 }
 
-func chatBody(w http.ResponseWriter, r *http.Request, alias string, contextPerSlot int) ([]byte, int, error) {
+func chatBody(w http.ResponseWriter, r *http.Request, alias string, maxContext int) ([]byte, int, error) {
 	if media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); media != "application/json" {
 		return nil, 415, errors.New("expected application/json")
 	}
@@ -465,10 +341,10 @@ func chatBody(w http.ResponseWriter, r *http.Request, alias string, contextPerSl
 		return nil, 400, errors.New("output token limit must be a positive integer")
 	}
 	// Many OpenAI clients send a large default output budget (often 4096).
-	// The engine stops at the slot's context limit anyway, so cap the budget
+	// The engine stops at the context limit anyway, so cap the budget
 	// instead of rejecting an otherwise valid request.
-	if max > contextPerSlot-1 {
-		max = contextPerSlot - 1
+	if max > maxContext-1 {
+		max = maxContext - 1
 	}
 	fields["max_tokens"] = json.RawMessage(strconv.Itoa(max))
 	data, err = json.Marshal(fields)
@@ -476,7 +352,7 @@ func chatBody(w http.ResponseWriter, r *http.Request, alias string, contextPerSl
 }
 
 // OpenAI clients may attach metadata and provider-specific options to a
-// completion. Only pass known inference fields to llama.cpp, whose API also
+// completion. Only pass known inference fields to Basalt, whose API also
 // accepts engine extensions we do not expose. Never silently drop media inputs.
 func normalizeChatFields(fields map[string]json.RawMessage) error {
 	for key, value := range fields {
@@ -486,7 +362,7 @@ func normalizeChatFields(fields map[string]json.RawMessage) error {
 		}
 		switch key {
 		case "model", "messages", "stream", "max_tokens", "max_completion_tokens", "temperature",
-			"top_p", "top_k", "min_p", "seed", "stop", "frequency_penalty", "presence_penalty", "n", "cache_prompt", "ignore_eos",
+			"top_p", "top_k", "min_p", "seed", "stop", "frequency_penalty", "presence_penalty", "n",
 			"tools", "tool_choice", "parallel_tool_calls":
 			// Tool-specific fields are validated together below.
 		case "stream_options":
@@ -555,7 +431,7 @@ func run(ctx context.Context, args []string) error {
 	cache := f.String("cache", env("MODEL_CACHE", "/runpod-volume/models"), "verified model cache root")
 	var source *string
 	if mode == "stage-model" {
-		source = f.String("source", "", "directory with the local shards and F16 projector; unset downloads missing pinned files")
+		source = f.String("source", "", "directory with the local .basalt pack; unset downloads the pinned file")
 	}
 	if err := f.Parse(args); err != nil {
 		return err
@@ -567,13 +443,13 @@ func run(ctx context.Context, args []string) error {
 	case "serve":
 		return serve(ctx, *cache, m)
 	case "stage-model":
-		paths, err := stageBundle(ctx, *cache, m, stageSource(ctx, m, *source))
+		path, err := stageModel(ctx, *cache, m, stageSource(ctx, m, *source))
 		if err == nil {
-			log.Printf("verified model staged: %s; projector: %s", paths.Weights, paths.Projector)
+			log.Printf("verified model staged: %s", path)
 		}
 		return err
 	case "verify-model":
-		return verifyBundle(ctx, *cache, m)
+		return verifyModel(ctx, *cache, m)
 	default:
 		return errors.New("expected serve, stage-model, or verify-model")
 	}

@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	maxVisionBody  = 6 << 20
+	maxVisionBody  = maxBody + 6<<20 // text plus two base64 images
 	maxImages      = 2
 	maxImageBytes  = 2 << 20
 	maxImagePixels = 4 << 20 // combined across all images in a request
@@ -39,7 +39,7 @@ type inlineImage struct {
 	URL string `json:"url"`
 }
 
-// Normalize the message objects before forwarding. In particular, llama-server
+// Normalize the message objects before forwarding. In particular, Basalt
 // also accepts URLs and file paths; this gateway forwards inline image bytes only.
 func validateMessages(raw json.RawMessage) ([]chatMessage, int, error) {
 	var messages []chatMessage

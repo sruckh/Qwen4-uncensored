@@ -28,17 +28,10 @@ func fixtureModel() (model, map[string]string) {
 
 func TestLockedModel(t *testing.T) {
 	m := lockedModel()
-	if m.Repo != "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF" || m.Revision != "95e7771c7eddf10c46201b6f425bf03d353b175c" || m.Alias != "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M" || len(m.Shards) != 2 {
-		t.Fatal("model lock does not match required model")
-	}
-	wantProjector := shard{Name: "mmproj-Qwen4-35B-A3B-F16.gguf", Bytes: 899283104, SHA256: "2cbab98319622627295d8bc182e79e504e5417c868633119fe1c0037561f1855"}
-	if m.Projector != wantProjector {
-		t.Fatalf("unexpected projector: %+v", m.Projector)
-	}
-	for i, s := range m.Shards {
-		if s.Name != fmt.Sprintf("%s-%05d-of-00002.gguf", m.Alias, i+1) || len(s.SHA256) != 64 || s.Bytes != []int64{28292243744, 15360344256}[i] {
-			t.Fatalf("unexpected shard: %+v", s)
-		}
+	want := shard{Name: "Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt", Bytes: 35132991527, SHA256: "3112d2130aa831d0d85e8160954df068f5c584f6c1de213978994926995ca00c"}
+	if m.Repo != "AtomicChat/Qwen4-35B-A3B-Uncensored-Basalt" || m.Revision != "c060f145b58228bb3b06cb953be2554eac9c9705" ||
+		m.Alias+".basalt" != want.Name || len(m.Shards) != 1 || m.Shards[0] != want {
+		t.Fatalf("model lock does not match the required pack: %+v", m)
 	}
 }
 
@@ -211,30 +204,5 @@ func TestStreamingAndBoundedAdmission(t *testing.T) {
 	defer overflow.Body.Close()
 	if overflow.StatusCode != 429 {
 		t.Errorf("second request should be rejected at capacity: %d", overflow.StatusCode)
-	}
-}
-
-func TestProfileUsesFixedPerSlotContextAndNoFit(t *testing.T) {
-	t.Setenv("SLOTS", "4")
-	t.Setenv("CONTEXT_PER_SLOT", "4096")
-	t.Setenv("IMAGE_MIN_TOKENS", "1024")
-	t.Setenv("IMAGE_MAX_TOKENS", "1024")
-	t.Setenv("UBATCH", "2048")
-	t.Setenv("BATCH", "2048")
-	t.Setenv("MMPROJ_OFFLOAD", "on")
-	p, err := loadProfile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := strings.Join(p.args(lockedModel(), modelPaths{Weights: "shard1", Projector: "projector.gguf"}, 8081), " ")
-	for _, a := range []string{"--ctx-size 16384", "--parallel 4", "--fit off", "--no-kv-unified", "--cont-batching", "--no-agent", "--jinja", "--cpu-moe", "--mmproj projector.gguf", "--image-min-tokens 1024", "--image-max-tokens 1024", "--mmproj-offload"} {
-		if !strings.Contains(args, a) {
-			t.Errorf("missing %s", a)
-		}
-	}
-	t.Setenv("CACHE_V", "q8_0")
-	t.Setenv("FLASH_ATTN", "off")
-	if _, err = loadProfile(); err == nil {
-		t.Fatal("quantized V without Flash Attention accepted")
 	}
 }

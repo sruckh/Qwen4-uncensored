@@ -2,79 +2,19 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
-
-func TestUpgradeVisionCacheWithoutOpeningWeightShards(t *testing.T) {
-	ctx := context.Background()
-	source, local := t.TempDir(), t.TempDir()
-	m, blobs := fixtureModel()
-	projector := "GGUF:projector"
-	m.Projector = shard{"projector.gguf", int64(len(projector)), fmt.Sprintf("%x", sha256.Sum256([]byte(projector)))}
-	open := func(s shard) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(blobs[s.Name])), nil }
-	original, err := stageModel(ctx, source, m, open)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cachedBundle(source, m); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected readiness to require projector: %v", err)
-	}
-	projectorOnly := func(value string) func(shard) (io.ReadCloser, error) {
-		return func(s shard) (io.ReadCloser, error) {
-			if s != m.Projector {
-				t.Fatalf("asked to download weight shard again: %s", s.Name)
-			}
-			return io.NopCloser(strings.NewReader(value)), nil
-		}
-	}
-	if _, err := stageBundle(ctx, source, m, projectorOnly("GGUF:corrupted")); err == nil || !strings.Contains(err.Error(), "SHA-256") {
-		t.Fatalf("wrong projector accepted: %v", err)
-	}
-	if _, err := cachedBundle(source, m); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("corrupt projector promoted: %v", err)
-	}
-	paths, err := stageBundle(ctx, source, m, projectorOnly(projector))
-	if err != nil || paths.Weights != original || filepath.Base(paths.Projector) != m.Projector.Name {
-		t.Fatalf("cache upgrade: %+v, %v", paths, err)
-	}
-	_, err = stageBundle(ctx, source, m, func(shard) (io.ReadCloser, error) {
-		t.Fatal("opened source on warm vision cache")
-		return nil, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	localPaths, err := stageBundleFromCache(ctx, local, source, m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyBundle(ctx, local, m); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(localPaths.Projector); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyBundle(ctx, local, m); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing projector accepted by verify-model: %v", err)
-	}
-}
 
 func testImage(t *testing.T, format string, width, height int) string {
 	t.Helper()
@@ -154,30 +94,5 @@ func TestVisionGatewayForwardsOnlyValidatedInlineImages(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("expected one upstream request, got %d", calls.Load())
-	}
-}
-
-func TestVisionProfileRejectsOverlargeTokenBudgetAndCanUseCPUProjector(t *testing.T) {
-	t.Setenv("MMPROJ_OFFLOAD", "off")
-	t.Setenv("IMAGE_MIN_TOKENS", "1024")
-	t.Setenv("IMAGE_MAX_TOKENS", "2048")
-	t.Setenv("BATCH", "4096")
-	t.Setenv("UBATCH", "2048")
-	t.Setenv("CONTEXT_PER_SLOT", "4096")
-	if _, err := loadProfile(); err == nil {
-		t.Fatal("accepted image budget exceeding half the physical microbatch")
-	}
-	t.Setenv("UBATCH", "4096")
-	if _, err := loadProfile(); err == nil {
-		t.Fatal("accepted an image budget that leaves no available text context")
-	}
-	t.Setenv("CONTEXT_PER_SLOT", "6144")
-	p, err := loadProfile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := strings.Join(p.args(lockedModel(), modelPaths{Weights: "shard1", Projector: "projector.gguf"}, 8081), " ")
-	if !strings.Contains(args, "--no-mmproj-offload") {
-		t.Fatal("profile did not request CPU projector")
 	}
 }
