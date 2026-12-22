@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/jpeg"
 	"image/png"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -32,11 +35,38 @@ func testImage(t *testing.T, format string, width, height int) string {
 	return "data:image/" + format + ";base64," + base64.StdEncoding.EncodeToString(out.Bytes())
 }
 
+// pngHeader declares dimensions without pixel data, which is all the gateway reads.
+func pngHeader(width, height uint32) string {
+	ihdr := append([]byte("IHDR"), binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, width), height)...)
+	ihdr = append(ihdr, 8, 2, 0, 0, 0)
+	data := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\r"), ihdr...)
+	data = binary.BigEndian.AppendUint32(data, crc32.ChecksumIEEE(ihdr))
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+func TestLargePhotoSizedImagesAreAccepted(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 1200, 900)) // noise: about 3 MB as PNG
+	rand.New(rand.NewSource(1)).Read(img.Pix)
+	var out bytes.Buffer
+	if err := png.Encode(&out, img); err != nil || out.Len() < 2_700_000 {
+		t.Fatalf("fixture is %d bytes, %v", out.Len(), err)
+	}
+	uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(out.Bytes())
+	if _, err := inlineImagePixels(uri); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := inlineImagePixels(pngHeader(8000, 6000)); err != nil || n != 48_000_000 {
+		t.Fatalf("48 MP camera image: %d, %v", n, err)
+	}
+	if maxVisionBody > 30_000_000 || base64.StdEncoding.EncodedLen(maxImageBytes) > maxVisionBody {
+		t.Fatal("image limits do not fit Runpod's 30 MB request limit")
+	}
+}
+
 func TestVisionGatewayForwardsOnlyValidatedInlineImages(t *testing.T) {
 	pngURI := testImage(t, "png", 64, 64)
 	jpegURI := testImage(t, "jpeg", 32, 32)
-	largePixels := testImage(t, "png", 1600, 1600)
-	wide := testImage(t, "png", maxImageSide+1, 1)
+	largest := pngHeader(8192, 8192)
 	var calls atomic.Int32
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -76,9 +106,10 @@ func TestVisionGatewayForwardsOnlyValidatedInlineImages(t *testing.T) {
 		{"invalid base64", "user", part("data:image/png;base64,%%%"), 400},
 		{"wrong mime", "user", part(strings.Replace(jpegURI, "image/jpeg", "image/png", 1)), 400},
 		{"wrong role", "system", part(pngURI), 400},
-		{"too many", "user", strings.Join([]string{part(pngURI), part(pngURI), part(pngURI)}, ","), 413},
-		{"combined pixels", "user", part(largePixels) + "," + part(largePixels), 413},
-		{"too wide", "user", part(wide), 413},
+		{"too many", "user", strings.TrimSuffix(strings.Repeat(part(pngURI)+",", maxImages+1), ","), 413},
+		{"combined pixels", "user", part(largest) + "," + part(largest) + "," + part(pngURI), 413},
+		{"too many pixels", "user", part(pngHeader(8193, 8192)), 413},
+		{"too wide", "user", part(pngHeader(maxImageSide+1, 1)), 413},
 		{"too many decoded bytes", "user", part("data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, maxImageBytes+1))), 413},
 	}
 	for _, x := range cases {

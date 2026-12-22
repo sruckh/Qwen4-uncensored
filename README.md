@@ -158,13 +158,13 @@ Set `stream: true` for server-sent events. For streaming token counts, also pass
 
 | Limit | Value |
 | --- | --- |
-| Request body | 8 MiB text-only; 14 MiB with images |
-| Images | Up to 2 inline PNG or JPEG images |
-| Decoded size | 2 MiB per image |
-| Dimensions | 4,096 pixels per side; 4,194,304 pixels combined |
+| Request body | 8 MiB text-only; 30 MB with images (Runpod's own limit) |
+| Images | Up to 8 inline PNG or JPEG images, counting those in earlier messages |
+| Image file size | 20 MiB per image; base64 adds a third, so all images together must stay near 20 MiB |
+| Dimensions | 16,384 pixels per side; 64 megapixels per image; 128 megapixels combined |
 | Context | 252,144 tokens per request, including text, images, tool definitions, and output |
 | Output budget | 256 tokens when omitted; larger values are shortened to the room left in the context, not rejected |
-| Image tokens | Set by Basalt from the image size; there is no per-image cap to configure |
+| Image tokens | Set by Basalt from the image dimensions, up to 16,384 per image |
 | Concurrency | Twice the running slots per worker (8 on 32 GB, 16 on 96 GB); more get `429` with `Retry-After: 1` |
 | Timeouts | 60 s to receive the whole request, including the body; 10 min per request at the worker |
 
