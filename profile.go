@@ -137,7 +137,9 @@ func (p profile) args(m model, pack string, port int) []string {
 		"--drafter", "mtp", "--spec", strconv.Itoa(p.Spec), "--mtp-window", strconv.Itoa(p.MTPWindow),
 		"--conversation-cache-mib", strconv.Itoa(p.ConvCache),
 		"--vision", "dynamic", "--media-cache",
-		"--reasoning-effort", p.Effort}
+		// By default thinking is cut off at about 75% of the output limit to keep
+		// room for the answer. Never cut it short.
+		"--reasoning-effort", p.Effort, "--answer-room", "0"}
 }
 
 func probeGPU(ctx context.Context) (gpu, error) {

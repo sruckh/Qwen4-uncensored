@@ -31,7 +31,7 @@ func TestProfileScalesSlotsAndPoolWithTheCard(t *testing.T) {
 		for flag, want := range map[string]string{
 			"--max-context": "252144", "--kv": "int8", "--max-running": x.slots, "--kv-pool": x.pool,
 			"--ple-io": "ram", "--drafter": "mtp", "--host": "127.0.0.1", "--health-loading": "503",
-			"--vision": "dynamic", "--reasoning-effort": "none", "serve": "/models/a.basalt",
+			"--vision": "dynamic", "--reasoning-effort": "none", "--answer-room": "0", "serve": "/models/a.basalt",
 		} {
 			if got := flagValue(args, flag); got != want {
 				t.Errorf("%s: %s = %q, want %q", x.name, flag, got, want)

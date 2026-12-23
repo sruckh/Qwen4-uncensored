@@ -6,8 +6,8 @@
 
 [Quick start](#quick-start) · [Runpod setup](#runpod-setup) · [API examples](#api-examples) · [Verification](#verification-and-tuning)
 
-> [!IMPORTANT]
-> **The Basalt worker has not run on a GPU yet.** Its settings are derived from Basalt's documented memory figures. Run `make verify-gpu` on a target card before sending it traffic.
+> [!NOTE]
+> **Text chat and image input work on a live Runpod endpoint.** A nearly full context, several requests at once, and the tuning profiles have not been measured on a GPU yet.
 
 ## How requests flow
 
@@ -218,6 +218,8 @@ On a 32 GB card, conversations that together exceed the pool take VRAM from the 
 | `SPEC`, `MTP_WINDOW` | `8`, `32768` | Basalt's defaults. This pack has the MTP drafter only |
 | `CONVERSATION_CACHE_MIB` | `8192` | Keeps displaced conversations in RAM so a returning chat is not read again |
 | `REASONING_EFFORT` | `none` | Matches the earlier worker, which ran with reasoning off |
+
+Basalt normally stops thinking at about 75% of the output limit to leave room for the answer. The worker turns that off with `--answer-room 0`, so with reasoning on, a long think can use the whole limit; give those requests a generous `max_tokens`.
 
 `make benchmark` compares the defaults with a full MTP window, `nvfp4` KV, eight slots, and shorter drafts. A profile must also pass the vision and long-context cases. Apply `selected_profile.overrides` from `.goals/throughput-qwen4.json` only after a passing run, and requalify when changing the GPU, storage, model, or runtime.
 
