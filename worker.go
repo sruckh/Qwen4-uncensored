@@ -28,6 +28,9 @@ import (
 // escaped or non-Latin text.
 const maxBody = 8 << 20
 
+// Reply limit for requests that do not set one.
+const defaultMaxTokens = 8192
+
 const (
 	starting int32 = iota
 	ready
@@ -321,7 +324,7 @@ func chatBody(w http.ResponseWriter, r *http.Request, alias string, maxContext i
 	if err != nil {
 		return nil, 400, err
 	}
-	max := 256
+	max := defaultMaxTokens
 	if raw, ok := fields["max_completion_tokens"]; ok {
 		if _, both := fields["max_tokens"]; both {
 			return nil, 400, errors.New("provide only one output token limit")

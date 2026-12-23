@@ -206,3 +206,23 @@ func TestStreamingAndBoundedAdmission(t *testing.T) {
 		t.Errorf("second request should be rejected at capacity: %d", overflow.StatusCode)
 	}
 }
+
+func TestReplyLimitDefaultsAndNeverExceedsContext(t *testing.T) {
+	for _, x := range []struct {
+		limit   string
+		context int
+		want    string
+	}{
+		{"", defaultContext, `"max_tokens":8192`},
+		{"", 2048, `"max_tokens":2047`},
+		{`,"max_tokens":100`, defaultContext, `"max_tokens":100`},
+		{`,"max_completion_tokens":20000`, defaultContext, `"max_tokens":20000`},
+	} {
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"test","messages":[{"role":"user","content":"hi"}]`+x.limit+`}`))
+		r.Header.Set("Content-Type", "application/json")
+		data, _, err := chatBody(httptest.NewRecorder(), r, "test", x.context)
+		if err != nil || !strings.Contains(string(data), x.want) {
+			t.Errorf("limit %q, context %d: got %s, %v; want %s", x.limit, x.context, data, err, x.want)
+		}
+	}
+}
